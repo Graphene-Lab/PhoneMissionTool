@@ -196,12 +196,19 @@ public class PhoneMissionTool : BaseAgentTool
                     answer = await TriageOverride(i, entry, ct).ConfigureAwait(false);
                 else
                     answer = TriageWithLlm(entry, conversation);
-                if (!string.IsNullOrWhiteSpace(answer))
+                if (string.IsNullOrWhiteSpace(answer))
                 {
-                    var triage = ParseTriage(answer);
-                    if (triage != null && triage.Legitimate && triage.ActionRequired)
-                        ApplyTriage(entry, triage);
+                    Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' triage gave no answer — retried at the next poll");
+                    break;
                 }
+                var triage = ParseTriage(answer);
+                if (triage == null)
+                {
+                    Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' triage answer was not valid JSON — retried at the next poll");
+                    break;
+                }
+                if (triage.Legitimate && triage.ActionRequired)
+                    ApplyTriage(entry, triage);
                 processed.Add(key);
                 SaveProcessed(processed);
                 count++;

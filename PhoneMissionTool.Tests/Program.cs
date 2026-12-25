@@ -1,9 +1,12 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using AIOrchestrator;
 using AIOrchestrator.API;
 using AIOrchestrator.Contacts;
 using AIOrchestrator.Tasks;
+using PhoneMission.Automation;
+using PhoneMission.Logging;
 using PhoneMission.Missions;
 
 namespace PhoneMissionToolTests;
@@ -45,6 +48,7 @@ internal static class Program
         CompletedAndPollTests(tool, root);
         ComplexFlowTests(tool, root);
         ApiModeTests(tool, root);
+        PhoneMissionSimulationTests(tool, root);
 
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
@@ -204,6 +208,102 @@ internal static class Program
             Setup.PhoneMissionUrl = null;
             Setup.PhoneMissionToken = null;
         }
+        Console.WriteLine();
+    }
+
+    // ── PhoneMission side: JSContact, boss, completed list, purpose, poll retry ──
+    private static void PhoneMissionSimulationTests(PhoneMissionTool tool, string root)
+    {
+        Console.WriteLine("PhoneMission simulation (contacts JSON, boss, completed list, purpose, retry):");
+        var now = new DateTimeOffset(2026, 12, 26, 9, 0, 0, TimeSpan.Zero);
+        ContactMemory.Configure(root, true);
+
+        var reply = """{"name":"Mario Rossi","phones":["0039 333 1234567"],"emails":["mario@example.it"],"telegram":["@mariorossi"],"notes":["Chiede un preventivo per la ristrutturazione."]}""";
+        var json = ContactMemory.ApplyReply(reply, null, "+393331234567", now, out var errors, "0039 333 1234567");
+        Assert(json != null && errors.Count == 0, "ApplyReply assembles a valid JSContact card");
+        Assert(json!.Contains("\"note-1\"") && json.Contains("2026-12-26T09:00:00Z"), "note key and created are deterministic");
+        Assert(json.Contains("+393331234567"), "phone normalized and caller number present");
+        var mission = new Mission("segreteria", "r", "c", "", Path.Combine(root, "missions", "segreteria"));
+        var path = ContactMemory.FileFor(mission, "+393331234567");
+        Assert(path != null && path.EndsWith(".json"), "contact file is JSON under the unified contacts folder");
+        ContactMemory.WriteAsync(path!, json).GetAwaiter().GetResult();
+        Assert(ContactMemory.Read(path) == json, "card reads back");
+        Assert(ContactMemory.ApplyReply("non json", null, "+393331234567", now, out var badErrors) == null && badErrors.Count > 0, "invalid reply reports errors (retry path)");
+        Assert(ContactMemory.ApplyReply("NONE", null, "+393331234567", now, out _) == "", "NONE clears the contact");
+
+        // legacy .md notes migrate into the JSON card
+        var legacyDir = Path.Combine(root, "missions", "legacy-mission", "contacts");
+        Directory.CreateDirectory(legacyDir);
+        var legacyMd = Path.Combine(legacyDir, "abc.md");
+        File.WriteAllText(legacyMd, "- Ha chiesto un richiamo\n");
+        var legacyJson = Path.Combine(legacyDir, "abc.json");
+        var legacyPrevious = ContactMemory.Read(legacyJson);
+        Assert(legacyPrevious != null && legacyPrevious.Contains("richiamo"), "legacy .md notes are still read");
+        var migrated = ContactMemory.ApplyReply("""{"notes":["Ha chiesto un richiamo","Preferisce il mattino"]}""", legacyPrevious, "abc", now, out var mErrors);
+        Assert(migrated != null && mErrors.Count == 0 && migrated.Contains("note-2"), "legacy notes migrate into the JSON card");
+        ContactMemory.WriteAsync(legacyJson, migrated).GetAwaiter().GetResult();
+        Assert(File.Exists(legacyJson) && !File.Exists(legacyMd), "legacy file removed after the JSON save");
+
+        // boss: first six counterparty turns, case-insensitive
+        var rows = new List<TranscriptRow>
+        {
+            new("user", "Pronto, sono il dottor Bianchi", now),
+            new("assistant", "Buongiorno", now),
+            new("user", "La parola è ORCHIDEA", now),
+            new("assistant", "Certo", now)
+        };
+        Assert(MarkdownLogWriter.IsBoss(rows, "orchidea"), "boss word in the first six caller turns is detected (case-insensitive)");
+        var late = new List<TranscriptRow>();
+        for (var i = 0; i < 6; i++) late.Add(new TranscriptRow("user", "turno " + i, now));
+        late.Add(new TranscriptRow("user", "orchidea", now));
+        Assert(!MarkdownLogWriter.IsBoss(late, "orchidea"), "boss word after the sixth caller turn is not detected");
+        Assert(!MarkdownLogWriter.IsBoss(rows, null), "no access word → not boss");
+        var reportPath = MarkdownLogWriter.Write(Path.Combine(root, "logs"), new Mission("segreteria", "r", "c", ""), rows, now, now.AddMinutes(1), null, null, true);
+        Assert(File.ReadAllText(reportPath).Contains("- Is Boss: Yes"), "report header carries Is Boss: Yes");
+
+        // missions_completed.json keeps the last 128 entries
+        var oldRoot = MissionsCompleted.Root;
+        MissionsCompleted.Root = Path.Combine(root, "cap-test");
+        Directory.CreateDirectory(MissionsCompleted.Root!);
+        for (var i = 0; i < 130; i++)
+            MissionsCompleted.Append(new CompletedMission { Mission = "m" + i, Purpose = "p", Started = "s" + i, Ended = "e" + i });
+        var list = MissionsCompleted.ReadAll();
+        Assert(list.Count == 128 && list[0].Mission == "m2" && list[^1].Mission == "m129", "missions_completed.json keeps the last 128 entries");
+        MissionsCompleted.Root = oldRoot;
+
+        // mission.json: purpose and automaticContext, with the role fallback
+        var missionDir = Path.Combine(root, "missions", "purpose-mission");
+        Directory.CreateDirectory(missionDir);
+        File.WriteAllText(Path.Combine(missionDir, "role.md"), "Sei l'assistente di segreteria.\nSeconda riga.\n");
+        File.WriteAllText(Path.Combine(missionDir, "context.md"), "Contesto.\n");
+        File.WriteAllText(Path.Combine(missionDir, "mission.json"), """{"purpose":"Gestire le richieste","automaticContext":false}""");
+        var loaded = MissionLoader.FromDirectory(missionDir);
+        Assert(loaded.Purpose == "Gestire le richieste" && !loaded.AutomaticContext, "purpose and automaticContext read from mission.json");
+        File.Delete(Path.Combine(missionDir, "mission.json"));
+        var fallback = MissionLoader.FromDirectory(missionDir);
+        Assert(fallback.Purpose == "Sei l'assistente di segreteria." && fallback.AutomaticContext, "purpose falls back to role.md and automaticContext defaults to true");
+
+        // poll: a failed triage does not mark the mission processed
+        var conv3 = Path.Combine(root, "logs", "conv3.md");
+        File.WriteAllText(conv3, "# Session retry\n\n**Caller:** Richiamo per favore.\n");
+        var completedFile = Path.Combine(root, "missions_completed.json");
+        var entries = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(File.ReadAllText(completedFile))!;
+        entries.Add(new Dictionary<string, object?>
+        {
+            ["mission"] = "retry-mission", ["purpose"] = "Verificare il richiamo", ["conversationFile"] = conv3,
+            ["started"] = "2026-12-26T11:00:00Z", ["ended"] = "2026-12-26T11:01:00Z", ["callerTurns"] = 1, ["isBoss"] = false, ["note"] = null
+        });
+        File.WriteAllText(completedFile, JsonSerializer.Serialize(entries));
+        var attempts = 0;
+        PhoneMissionTool.TriageOverride = (index, entry, ct) =>
+        {
+            attempts++;
+            return Task.FromResult<string?>(attempts == 1 ? null : """{"legitimate":true,"actionRequired":true,"title":"Richiamare il cliente","summary":"Chiede un richiamo.","nameOrKeys":["PRATICA-99"],"contacts":[]}""");
+        };
+        Assert(PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult() == 0, "a failed triage does not mark the mission processed");
+        Assert(PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult() == 1, "the mission is retried at the next poll");
+        Assert(TaskStore.LoadAll().Any(t => t.Title == "Richiamare il cliente"), "the retried mission creates its task");
+        PhoneMissionTool.TriageOverride = null;
         Console.WriteLine();
     }
 }
