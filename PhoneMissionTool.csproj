@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>True</GenerateDocumentationFile>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Configurations>Debug;Release;Test</Configurations>
+    <PackageId>Graphene.PhoneMissionTool</PackageId>
+    <Version>$([System.DateTime]::Now.ToString("1.yy.MM.dd"))</Version>
+    <Description>PhoneMission agent tool: list, create and start PhoneMission missions, read finished missions and their transcripts, and poll them for task triage.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>False</PackageRequireLicenseAcceptance>
+    <RepositoryUrl>https://github.com/Graphene-Lab/PhoneMissionTool</RepositoryUrl>
+    <PackageTags>agent;tool;phonemission;calls;transcripts;tasks;llm;automation</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AIOrchestrator\AIOrchestrator.csproj" Condition="Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Graphene.AIOrchestrator" Version="1.*" Condition="!Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="PhoneMissionTool.Tests\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="NuGetPackageId" Value="Graphene.PhoneMissionTool" />
+    <AssemblyMetadata Include="NuGetPackageVersion" Value="$(Version)" />
+    <InternalsVisibleTo Include="PhoneMissionTool.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="README.md">
+      <Pack>True</Pack>
+      <PackagePath>\</PackagePath>
+    </None>
+  </ItemGroup>
+</Project>
