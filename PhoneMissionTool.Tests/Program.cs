@@ -271,8 +271,8 @@ internal static class Program
         Assert(!ContactMemory.IsMentioned(numericCard, "Il mio numero è 1907405680"), "a card named with a number is not matched by name");
         var normalBlock = ContactMemory.BuildAgentBlock(rossi!, false);
         var bossBlock = ContactMemory.BuildAgentBlock(rossi!, true);
-        Assert(normalBlock.StartsWith("```contact") && normalBlock.Contains("[no output][Deterministic generated content, not an utterance by the counterparty. May contain confidential information]"), "normal block carries the contact fence and the confidential warning");
-        Assert(bossBlock.StartsWith("```contact") && bossBlock.Contains("[no output][Deterministic generated content") && !bossBlock.Contains("May contain confidential information"), "boss block omits the confidential warning");
+        Assert(normalBlock.StartsWith("[no output]") && normalBlock.Contains("```contact") && normalBlock.Contains("[no output][Deterministic generated content, not an utterance by the counterparty. May contain confidential information]"), "normal block carries the leading no-output line, the contact fence and the confidential warning");
+        Assert(bossBlock.StartsWith("[no output]") && bossBlock.Contains("```contact") && bossBlock.Contains("[no output][Deterministic generated content") && !bossBlock.Contains("May contain confidential information"), "boss block omits the confidential warning");
         Assert(CallerTurns.IsBridgeMessage(normalBlock) && CallerTurns.IsBridgeMessage(bossBlock), "the injected block is recognised as a bridge message");
         Assert(!CallerTurns.IsBridgeMessage("Sono Mario Rossi"), "a caller turn is not a bridge message");
 
