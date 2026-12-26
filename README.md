@@ -18,6 +18,11 @@ each one into a task.
 Methods: `ListMissions`, `GetMission`, `CreateMission`, `StartMission`, `StopMission`, `GetStatus`,
 `GetCompletedMissions`, `DiscoverPhoneMission`.
 
+Team To Do pairing: the tool implements `IToolQrSetup`; `/toolsetup` in the host TUI shows a
+minimal pairing code (`ttd-pair://host:port/token`) as an ASCII QR code. The Team To Do app scans
+it and posts its identity (userId, display name, public key, router entry point) to the local
+pairing listener; the pairing is stored in `/.phonemission/teamtodo.json`.
+
 ## Background poll
 
 `PhoneMissionTool` registers a source in `AIOrchestrator.Background.BackgroundLoops` (every 60 s,

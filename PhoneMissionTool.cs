@@ -21,8 +21,24 @@ public enum PhoneMissionMode
 /// purpose and transcript, and find PhoneMission on the local network.
 /// </summary>
 [ToolPurpose(ToolPurpose.Telephony)]
-public class PhoneMissionTool : BaseAgentTool
+public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
 {
+    // IToolQrSetup — the Team To Do pairing code shown by /toolsetup in the host TUI. Implemented
+    // explicitly so the setup members stay out of the agent-facing public surface.
+    string IToolQrSetup.SetupName => "PhoneMissionTool — Team To Do";
+
+    string IToolQrSetup.SetupStatus => PhoneMissionToolPairing.Status;
+
+    string? IToolQrSetup.GetSetupCode()
+    {
+        try { return PhoneMissionToolPairing.EnsureCode(); }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool: pairing code not available — {ex.Message}");
+            return null;
+        }
+    }
+
     // Connection: local when PhoneMission runs on this machine (PHONEMISSION_ROOT /
     // Setup.PhoneMissionRoot), remote when Setup.PhoneMissionUrl is set (PhoneMission's LAN API,
     // optional Setup.PhoneMissionToken), otherwise discovered with mDNS. The background poll is a

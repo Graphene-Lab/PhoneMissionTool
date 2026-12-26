@@ -34,6 +34,7 @@ Checked 2026-12-26 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 ## Surface and file safety
 
 - OK — only the eight agent operations are public; the background registration, poll interval, provider and test seams are internal.
+- OK — the Team To Do pairing is exposed through `IToolQrSetup` (implemented explicitly, so its members stay out of the agent-facing surface); the pairing listener is internal and writes only the sandbox state file `/.phonemission/teamtodo.json`; the pairing code carries host, port and a one-time token, never a key.
 - OK — the only path the tool resolves is its own state file, through `SandboxPath.Resolve("/.phonemission")`.
 - OK — no public method exposes credentials, configuration or host paths (status, create and completed results carry no host path; the API token is never a parameter).
 
