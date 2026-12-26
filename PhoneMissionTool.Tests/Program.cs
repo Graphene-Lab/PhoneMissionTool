@@ -9,6 +9,10 @@ using AIOrchestrator.Tasks;
 using PhoneMission.Automation;
 using PhoneMission.Logging;
 using PhoneMission.Missions;
+using TeamToDo.Core.Domain;
+using TeamToDo.Core.Localization;
+using TeamToDo.Core.Protocol;
+using TeamToDoServices = TeamToDo.Core.Services;
 
 namespace PhoneMissionToolTests;
 
@@ -53,6 +57,8 @@ internal static class Program
         StopMissionTests(tool);
         MdnsTests(tool);
         PairingTests();
+        AgentTests();
+        TeamToDoAssignmentTests();
 
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
@@ -418,6 +424,89 @@ internal static class Program
         }
         Assert(ok, "pairing host is a LAN address (not link-local or CGNAT/Tailscale)");
         Console.WriteLine();
+    }
+
+    // ── Team To Do: the agent contact, the name from the boss mission, assignments mirrored to tasks ──
+    private static void AgentTests()
+    {
+        Console.WriteLine("Team To Do agent:");
+        var agent = PhoneMissionToolTeamToDo.EnsureIdentity("server.tc0.it");
+        Assert(agent != null && !string.IsNullOrWhiteSpace(agent.Value.userId) &&
+               !string.IsNullOrWhiteSpace(agent.Value.publicKey), "agent identity is created at pairing");
+        Assert(agent != null && agent.Value.displayName == "Steward", "the agent name defaults to Steward");
+        Assert(PhoneMissionToolTeamToDo.IsDefaultName, "the default name is recognisable");
+
+        PhoneMissionTool.MaybeNameAgentFromBossMission(new CompletedEntry { Mission = "prova", IsBoss = false, AgentName = "Marco" });
+        Assert(PhoneMissionToolTeamToDo.DisplayName == "Steward", "a mission without the access word does not name the agent");
+
+        PhoneMissionTool.MaybeNameAgentFromBossMission(new CompletedEntry { Mission = "ambrogio", IsBoss = true, AgentName = "Ambrogio" });
+        Assert(PhoneMissionToolTeamToDo.DisplayName == "Ambrogio", "a boss mission names the agent");
+        Assert(!PhoneMissionToolTeamToDo.IsDefaultName, "the name is no longer the default");
+
+        PhoneMissionTool.MaybeNameAgentFromBossMission(new CompletedEntry { Mission = "altra", IsBoss = true, AgentName = "Giovanni" });
+        Assert(PhoneMissionToolTeamToDo.DisplayName == "Ambrogio", "a later boss mission does not rename the agent");
+        Console.WriteLine();
+    }
+
+    private static void TeamToDoAssignmentTests()
+    {
+        Console.WriteLine("Team To Do assignments:");
+        var network = new Dictionary<string, InMemoryTransport>();
+        var boss = new TeamToDoServices.TeamToDoService(new TeamToDoServices.MemoryStateStore(), new Localizer(), () => DateTime.UtcNow);
+        boss.Connect(new InMemoryTransport(network, "1", "PUB-1"), "Boss");
+        var worker = new TeamToDoServices.TeamToDoService(new TeamToDoServices.MemoryStateStore(), new Localizer(), () => DateTime.UtcNow);
+        worker.Connect(new InMemoryTransport(network, "9", "PUB-9"), "Steward");
+
+        var team = boss.CreateTeam("Casa", TeamMode.Workflow);
+        boss.AddAgent(new TeamToDoServices.ContactCardPayload { UserId = "9", DisplayName = "Steward", PublicKey = "PUB-9" });
+        PumpUntil(boss, worker, () => worker.State.Teams.Any(t => t.TeamId == team.TeamId) &&
+                                     worker.State.Memberships.Any(m => m.TeamId == team.TeamId && m.UserId == "9" &&
+                                                                      m.Status == MembershipStatus.Active));
+        PumpUntil(boss, worker, () => true, 300);
+        var list = boss.CreateList(team.TeamId, "Backlog");
+        PumpUntil(boss, worker, () => worker.Lists(team.TeamId).Count == 1);
+        var task = boss.CreateTask(team.TeamId, list.ListId, "Prepara il preventivo",
+            dueAt: DateTime.UtcNow.AddDays(1), assigneeIds: new[] { "9" }, approvalRequired: false);
+        PumpUntil(boss, worker, () => worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        Assert(worker.State.Tasks.Any(t => t.TaskId == task.TaskId), "the assigned task reaches the agent");
+        if (!worker.State.Tasks.Any(t => t.TaskId == task.TaskId))
+        {
+            Console.WriteLine();
+            return;
+        }
+
+        PhoneMissionToolTeamToDo.HandleAssignments(worker);
+        var local = worker.State.Tasks.First(t => t.TaskId == task.TaskId);
+        Assert(local.Assignments.Any(a => a.UserId == "9" &&
+                                          a.State is AssignmentState.Accepted or AssignmentState.InProgress),
+            "the agent accepts the assignment");
+        var record = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == "ttd:" + task.TaskId);
+        Assert(record != null && record.Title == "Prepara il preventivo",
+            "an AIOrchestrator task is created for the assignment");
+
+        if (record != null)
+        {
+            record.Completed = TaskStore.Iso(DateTime.UtcNow);
+            TaskStore.Save(record, out _);
+        }
+
+        PhoneMissionToolTeamToDo.HandleAssignments(worker);
+        PumpUntil(boss, worker, () => boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.CompletedByAssignees);
+        Assert(boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.CompletedByAssignees,
+            "completing the local task completes the Team To Do one");
+        Console.WriteLine();
+    }
+
+    private static void PumpUntil(TeamToDoServices.TeamToDoService a, TeamToDoServices.TeamToDoService b, Func<bool> condition, int timeoutMs = 10000)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < timeoutMs)
+        {
+            a.ProcessPending();
+            b.ProcessPending();
+            if (condition()) return;
+            Thread.Sleep(10);
+        }
     }
 
     // ── mDNS discovery: PhoneMission advertises, PhoneMissionTool finds ──

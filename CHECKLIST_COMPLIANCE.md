@@ -1,15 +1,15 @@
 # PhoneMissionTool — TOOL_CHECKLIST Compliance
 
-Checked 2026-12-26 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
+Checked 2026-12-27 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 
 ## Release and layout
 
 - OK — `PhoneMissionTool.csproj` uses the date-based `1.yy.MM.dd` version expression.
 - OK — both channels: `publish.yml` packs `Graphene.PhoneMissionTool` on a `v*` tag, `plugin-release.yml` publishes the host plugin zip on the same tag.
 - Open — not yet listed in the public store (`Graphene-Lab/AgentBridge-PluginStore`, `v1/plugins.json`): the entry is added with the first published release (waiting for the nuget.org trusted-publishing policy for this repository).
-- OK — AIOrchestrator is referenced at sibling level (`..\AIOrchestrator\AIOrchestrator.csproj`, conditional) with the `Graphene.AIOrchestrator` package fallback; nothing is copied.
-- OK — `plugin-release.yml` strips the AIOrchestrator closure from the zip; the plugin folder never carries `AIOrchestrator.dll` or its dependency graph.
-- OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`); mission files belong to PhoneMission and are not written by the tool.
+- OK — AIOrchestrator is referenced at sibling level (`..\AIOrchestrator\AIOrchestrator.csproj`, conditional) with the `Graphene.AIOrchestrator` package fallback; nothing is copied. `TeamToDo.Core` follows the same pattern (`..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj`, conditional, `Graphene.TeamToDo.Core` package fallback).
+- OK — `plugin-release.yml` strips the AIOrchestrator closure from the zip; the plugin folder never carries `AIOrchestrator.dll` or its dependency graph (`EncryptedMessaging` and `TeamToDo.Core` are unique dependencies and travel in the zip).
+- OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`), the Team To Do agent identity in `/.phonemission/agent.json`, its Team To Do state in `/.phonemission/teamtodo-state.json`; mission files belong to PhoneMission and are not written by the tool.
 - OK — no process working-directory use: the local root comes from `PHONEMISSION_ROOT` / `Setup.PhoneMissionRoot`, the remote URL from `Setup.PhoneMissionUrl`, otherwise mDNS discovery.
 
 ## Agent-facing descriptions
@@ -34,7 +34,7 @@ Checked 2026-12-26 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 ## Surface and file safety
 
 - OK — only the eight agent operations are public; the background registration, poll interval, provider and test seams are internal.
-- OK — the Team To Do pairing is exposed through `IToolQrSetup` (implemented explicitly, so its members stay out of the agent-facing surface); the pairing listener is internal and writes only the sandbox state file `/.phonemission/teamtodo.json`; the pairing code carries host, port and a one-time token, never a key.
+- OK — the Team To Do pairing is exposed through `IToolQrSetup` (implemented explicitly, so its members stay out of the agent-facing surface); the pairing listener is internal and writes only the sandbox state files `/.phonemission/teamtodo.json` and `/.phonemission/agent.json`; the pairing code carries host, port and a one-time token, never a key. The Team To Do client (accepting assigned tasks, creating AIOrchestrator tasks, completing them back) is internal background work, not a public method.
 - OK — the only path the tool resolves is its own state file, through `SandboxPath.Resolve("/.phonemission")`.
 - OK — no public method exposes credentials, configuration or host paths (status, create and completed results carry no host path; the API token is never a parameter).
 
@@ -50,7 +50,7 @@ Checked 2026-12-26 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 ## Standardized support
 
 - N/A — the tool does not describe or preview file content, so `FileManager.GetFileInfo` is not applicable.
-- N/A — the tool creates or modifies no sandbox file (only its internal poll watermark), so `GitSupport.Snapshot` is not applicable.
+- N/A — no public method creates or modifies a sandbox file (the internal background poll and Team To Do client write the watermark, the agent state and the task store through `TaskStore`), so `GitSupport.Snapshot` is not applicable.
 - N/A — no sandbox file operation, so no `FileEvents.Raise`.
 - N/A — no file is created or modified by a method, so there is no path to return.
 - OK — the LLM triage answer is cleaned with `Utility.RemoveFencesEncapsulationAndFixTrim` before parsing.

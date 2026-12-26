@@ -73,7 +73,7 @@ internal static class PhoneMissionToolPairing
             Load();
             return string.IsNullOrWhiteSpace(PairedUserId)
                 ? "not paired — scan this QR code with the Team To Do app"
-                : $"paired with {PairedName ?? PairedUserId}";
+                : $"paired with {PairedName ?? PairedUserId} — agent {PhoneMissionToolTeamToDo.DisplayName}";
         }
     }
 
@@ -269,7 +269,23 @@ internal static class PhoneMissionToolPairing
             }, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
             File.Move(tmp, StateFile, overwrite: true);
             Log.LogStep($"PhoneMissionTool pairing: paired with {PairedName ?? PairedUserId}");
-            return (200, "{\"paired\":true,\"tool\":\"PhoneMissionTool\"}");
+
+            // The app adds the agent as a contact and an active team member: it needs the agent identity.
+            var agent = PhoneMissionToolTeamToDo.EnsureIdentity(PairedEntryPoint);
+            PhoneMissionToolTeamToDo.Start();
+            var reply = new Dictionary<string, object?>
+            {
+                ["paired"] = true,
+                ["tool"] = "PhoneMissionTool"
+            };
+            if (agent != null)
+                reply["agent"] = new
+                {
+                    userId = agent.Value.userId,
+                    displayName = agent.Value.displayName,
+                    publicKey = agent.Value.publicKey
+                };
+            return (200, JsonSerializer.Serialize(reply));
         }
         catch (Exception ex)
         {

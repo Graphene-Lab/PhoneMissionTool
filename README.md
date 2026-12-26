@@ -19,9 +19,24 @@ Methods: `ListMissions`, `GetMission`, `CreateMission`, `StartMission`, `StopMis
 `GetCompletedMissions`, `DiscoverPhoneMission`.
 
 Team To Do pairing: the tool implements `IToolQrSetup`; `/toolsetup` in the host TUI shows a
-minimal pairing code (`ttd-pair://host:port/token`) as an ASCII QR code. The Team To Do app scans
+minimal pairing code (`ttd-pair://host:port/token`) as a QR code. The Team To Do app scans
 it and posts its identity (userId, display name, public key, router entry point) to the local
 pairing listener; the pairing is stored in `/.phonemission/teamtodo.json`.
+
+## Team To Do agent
+
+The tool is itself a Team To Do member: it owns an identity (key pair from a passphrase in
+`/.phonemission/agent.json`) and answers the pairing with it, so the app adds it as a contact and
+as an active member of the user's teams. The contact is named like the role the agent plays toward
+the boss: default **Steward**, set from the first finished mission where the boss authenticated
+with the access word (`isBoss`), reading `agentName` in mission.json or the first sentence of
+`role.md` («Sei Ambrogio, …»); once set it is not renamed by later missions.
+
+A background client (every 3 s, Team To Do state in `/.phonemission/teamtodo-state.json`) keeps
+the connection to the router, asks for a snapshot on connect, accepts the tasks assigned to the
+agent and creates one AIOrchestrator task per assignment (`mission` = `ttd:<taskId>`), with the
+Team To Do title and description in the body; when that task is completed the Team To Do one is
+completed too.
 
 ## Background poll
 

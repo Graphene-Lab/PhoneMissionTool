@@ -19,10 +19,12 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AIOrchestrator\AIOrchestrator.csproj" Condition="Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
+    <ProjectReference Include="..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj" Condition="Exists('..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj')" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Graphene.AIOrchestrator" Version="1.*" Condition="!Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
+    <PackageReference Include="Graphene.TeamToDo.Core" Version="1.*" Condition="!Exists('..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj')" />
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
   </ItemGroup>
 

@@ -62,6 +62,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
     {
         if (!Setup.BackgroundLoopsEnabled) return;
         BackgroundLoops.RegisterSource("PhoneMissionTool", PollSeconds, _ => PollAsync(CancellationToken.None));
+        PhoneMissionToolTeamToDo.Start();
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -333,6 +334,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
             {
                 if (ct.IsCancellationRequested) break;
                 var entry = entries[i];
+                MaybeNameAgentFromBossMission(entry);
                 var key = KeyOf(entry);
                 if (processed.Contains(key)) continue;
 
@@ -421,6 +423,17 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
             ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
         if (task == null) Log.LogStep($"PhoneMissionTool: task not created ({error})");
         else Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' created task {task.Id}");
+    }
+
+    /// <summary>
+    /// Names the agent from a finished mission where the boss authenticated with the access word:
+    /// only while the agent still carries the default name (a later mission never renames it).
+    /// </summary>
+    internal static void MaybeNameAgentFromBossMission(CompletedEntry entry)
+    {
+        if (entry == null || !entry.IsBoss || string.IsNullOrWhiteSpace(entry.AgentName)) return;
+        if (!PhoneMissionToolTeamToDo.IsDefaultName) return;
+        PhoneMissionToolTeamToDo.SetAgentName(entry.AgentName!.Trim(), "mission " + entry.Mission);
     }
 
     private static string? TriageWithLlm(CompletedEntry entry, string? conversation)
@@ -529,6 +542,8 @@ public sealed class CompletedEntry
     public int CallerTurns { get; set; }
     /// <summary>True when the access word was verified in the first six counterparty turns.</summary>
     public bool IsBoss { get; set; }
+    /// <summary>The name the character played (mission.json agentName or the role's first sentence).</summary>
+    public string? AgentName { get; set; }
     /// <summary>Free note.</summary>
     public string? Note { get; set; }
 }
@@ -590,8 +605,8 @@ internal static class PhoneMissionClient
             if (Directory.Exists(dir))
                 foreach (var missionDir in Directory.GetDirectories(dir).OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
                 {
-                    var (name, purpose, mode, automatic) = ReadPlan(missionDir);
-                    if (name != null) list.Add(new { name, purpose, mode, automaticContext = automatic });
+                    var (name, purpose, mode, automatic, agentName) = ReadPlan(missionDir);
+                    if (name != null) list.Add(new { name, purpose, agentName, mode, automaticContext = automatic });
                 }
         }
         return JsonSerializer.Serialize(list, JsonOpts);
@@ -603,11 +618,12 @@ internal static class PhoneMissionClient
         var root = Root;
         var dir = root == null ? null : Path.Combine(root, "missions", SafeSegment(name));
         if (dir == null || !Directory.Exists(dir)) return JsonSerializer.Serialize(new { error = "mission not found" }, JsonOpts);
-        var (missionName, purpose, mode, automatic) = ReadPlan(dir);
+        var (missionName, purpose, mode, automatic, agentName) = ReadPlan(dir);
         return JsonSerializer.Serialize(new
         {
             name = missionName ?? name,
             purpose,
+            agentName,
             role = ReadFile(dir, "role.md"),
             context = ReadFile(dir, "context.md"),
             prompt = ReadFile(dir, "prompt.md"),
@@ -777,12 +793,14 @@ internal static class PhoneMissionClient
             request.Headers.TryAddWithoutValidation("X-PhoneMission-Token", Setup.PhoneMissionToken);
     }
 
-    private static (string? name, string purpose, string mode, bool automaticContext) ReadPlan(string dir)
+    private static (string? name, string purpose, string mode, bool automaticContext, string? agentName) ReadPlan(string dir)
     {
         var name = Path.GetFileName(dir);
-        var purpose = FirstLine(ReadFile(dir, "role.md"));
+        var role = ReadFile(dir, "role.md");
+        var purpose = FirstLine(role);
         var mode = "incoming";
         var automatic = true;
+        string? agentName = null;
         var planFile = Path.Combine(dir, "mission.json");
         if (File.Exists(planFile))
         {
@@ -796,10 +814,30 @@ internal static class PhoneMissionClient
                     mode = (m.GetString() ?? "incoming").Trim().ToLowerInvariant();
                 if (root.TryGetProperty("automaticContext", out var a) && a.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     automatic = a.GetBoolean();
+                if (root.TryGetProperty("agentName", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()))
+                    agentName = n.GetString()!.Trim();
             }
-            catch { return (null, "", "", true); }
+            catch { return (null, "", "", true, null); }
         }
-        return (name, purpose, mode, automatic);
+        return (name, purpose, mode, automatic, agentName ?? ExtractAgentName(role));
+    }
+
+    /// <summary>The character's name from the first sentence of the role: "Sei Ambrogio, …" or "You are Ambrogio, …".</summary>
+    internal static string? ExtractAgentName(string role)
+    {
+        var first = FirstLine(role ?? "");
+        foreach (var prefix in new[] { "Sei ", "You are " })
+        {
+            if (!first.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            var rest = first[prefix.Length..];
+            var end = rest.IndexOfAny(new[] { ',', '.', ';', ':', '—', '-' });
+            var name = (end >= 0 ? rest[..end] : rest).Trim();
+            var words = name.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length is 0 or > 4 || name.Length > 40 || !char.IsUpper(name[0])) return null;
+            return name;
+        }
+
+        return null;
     }
 
     private static string ReadFile(string dir, string file)
