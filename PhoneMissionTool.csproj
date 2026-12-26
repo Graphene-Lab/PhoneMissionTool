@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <PackageReference Include="Graphene.AIOrchestrator" Version="1.*" Condition="!Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
+    <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
   </ItemGroup>
 
   <ItemGroup>

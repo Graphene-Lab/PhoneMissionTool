@@ -109,6 +109,41 @@ public class PhoneMissionTool : BaseAgentTool
     }
 
     /// <summary>
+    /// Stops the session running on the PhoneMission reception (the control door): the call is ended
+    /// cleanly and the reception stays up, waiting for the next call.
+    /// </summary>
+    /// <returns>The PhoneMission reply as JSON, or an "Error: ..." message.</returns>
+    public string StopMission()
+    {
+        try { return PhoneMissionClient.StopMissionAsync(CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (Exception ex) { return $"Error: cannot stop the running mission ({ex.Message})"; }
+    }
+
+    /// <summary>
+    /// Searches the local network with mDNS for a PhoneMission LAN API (_phonemission._tcp) and
+    /// returns its URL. Use it when PhoneMission runs on another machine and no URL is configured.
+    /// </summary>
+    /// <param name="timeoutSeconds">How long to wait for an answer, in seconds (default 3).</param>
+    /// <returns>JSON {found, url}, or an "Error: ..." message.</returns>
+    public string DiscoverPhoneMission(int timeoutSeconds = 3)
+    {
+        try
+        {
+            PhoneMissionDiscovery.ResetCache();
+            var found = PhoneMissionDiscovery.Find(Math.Max(1, timeoutSeconds) * 1000);
+            return JsonSerializer.Serialize(new
+            {
+                found = found != null,
+                url = found == null ? null : $"http://{found.Value.host}:{found.Value.port}"
+            }, ClientJson);
+        }
+        catch (Exception ex)
+        {
+            return $"Error: mDNS search failed ({ex.Message})";
+        }
+    }
+
+    /// <summary>
     /// Returns the PhoneMission status: root folder, contacts layout, API address when remote.
     /// </summary>
     /// <returns>The status as JSON.</returns>
@@ -393,11 +428,22 @@ internal static class PhoneMissionClient
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
     private static readonly JsonSerializerOptions JsonOpts = PhoneMissionTool.ClientJson;
 
-    private static bool IsRemote => !string.IsNullOrWhiteSpace(Setup.PhoneMissionUrl);
-    private static string BaseUrl => (Setup.PhoneMissionUrl ?? "").TrimEnd('/');
+    private static bool IsRemote => !string.IsNullOrWhiteSpace(Setup.PhoneMissionUrl) || DiscoveredUrl() != null;
+    private static string BaseUrl => !string.IsNullOrWhiteSpace(Setup.PhoneMissionUrl)
+        ? Setup.PhoneMissionUrl!.TrimEnd('/')
+        : (DiscoveredUrl() ?? "").TrimEnd('/');
     private static string? Root => !string.IsNullOrWhiteSpace(Setup.PhoneMissionRoot)
         ? Setup.PhoneMissionRoot
         : Environment.GetEnvironmentVariable("PHONEMISSION_ROOT");
+
+    /// <summary>mDNS fallback: when there is no local root and no configured URL, find the API on
+    /// the local network (cached inside <see cref="PhoneMissionDiscovery"/>).</summary>
+    private static string? DiscoveredUrl()
+    {
+        if (Root != null) return null;
+        var found = PhoneMissionDiscovery.Find();
+        return found == null ? null : $"http://{found.Value.host}:{found.Value.port}";
+    }
 
     public static async Task<string> StatusAsync(CancellationToken ct)
     {
@@ -530,16 +576,27 @@ internal static class PhoneMissionClient
             var path = "/missions/" + Uri.EscapeDataString(name) + "/start" + (string.IsNullOrWhiteSpace(number) ? "" : "?number=" + Uri.EscapeDataString(number.Trim()));
             return await SendAsync(HttpMethod.Post, path, "", ct).ConfigureAwait(false);
         }
+        return await SendControlAsync("start " + name + (string.IsNullOrWhiteSpace(number) ? "" : " " + number.Trim()), ct).ConfigureAwait(false);
+    }
+
+    public static async Task<string> StopMissionAsync(CancellationToken ct)
+    {
+        if (IsRemote)
+            return await SendAsync(HttpMethod.Post, "/missions/current/stop", "", ct).ConfigureAwait(false);
+        return await SendControlAsync("stop", ct).ConfigureAwait(false);
+    }
+
+    private static async Task<string> SendControlAsync(string command, CancellationToken ct)
+    {
         try
         {
             using var client = new TcpClient();
-            client.Connect(System.Net.IPAddress.Loopback, 5177);
+            await client.ConnectAsync(System.Net.IPAddress.Loopback, 5177, ct).ConfigureAwait(false);
             using var stream = client.GetStream();
-            var command = "start " + name + (string.IsNullOrWhiteSpace(number) ? "" : " " + number.Trim()) + "\n";
-            stream.Write(Encoding.UTF8.GetBytes(command));
+            stream.Write(Encoding.UTF8.GetBytes(command + "\n"));
             stream.Flush();
             using var reader = new StreamReader(stream);
-            var reply = reader.ReadLine() ?? "";
+            var reply = await reader.ReadLineAsync(ct).ConfigureAwait(false) ?? "";
             return JsonSerializer.Serialize(new { reply }, JsonOpts);
         }
         catch (Exception ex)

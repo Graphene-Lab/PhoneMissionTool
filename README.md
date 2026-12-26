@@ -11,6 +11,12 @@ each one into a task.
   `missions_completed.json` in the root.
 - **Remote** (PhoneMission on another machine): `Setup.PhoneMissionUrl` (`http://host:8787`) and
   `Setup.PhoneMissionToken`, matching `PhoneMission:Api` in PhoneMission's `appsettings.json`.
+- **mDNS**: with no URL and no local root, the client searches `_phonemission._tcp.local` on the
+  local network (`PhoneMissionDiscovery`, answer cached 5 minutes, a miss 30 seconds);
+  `DiscoverPhoneMission(timeoutSeconds)` returns the URL found.
+
+Methods: `ListMissions`, `GetMission`, `CreateMission`, `StartMission`, `StopMission`, `GetStatus`,
+`GetCompletedMissions`, `DiscoverPhoneMission`.
 
 ## Background poll
 

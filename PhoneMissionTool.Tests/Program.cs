@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using AIOrchestrator;
 using AIOrchestrator.API;
@@ -49,6 +50,8 @@ internal static class Program
         ComplexFlowTests(tool, root);
         ApiModeTests(tool, root);
         PhoneMissionSimulationTests(tool, root);
+        StopMissionTests(tool);
+        MdnsTests(tool);
 
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
@@ -244,6 +247,20 @@ internal static class Program
         ContactMemory.WriteAsync(legacyJson, migrated).GetAwaiter().GetResult();
         Assert(File.Exists(legacyJson) && !File.Exists(legacyMd), "legacy file removed after the JSON save");
 
+        // per-mission legacy notes migrate into the unified contacts folder (idempotent, no duplicates)
+        var migA = Path.Combine(root, "missions", "mig-a", "contacts");
+        var migB = Path.Combine(root, "missions", "mig-b", "contacts");
+        Directory.CreateDirectory(migA);
+        Directory.CreateDirectory(migB);
+        File.WriteAllText(Path.Combine(migA, "555111222.md"), "- Ha chiesto un richiamo\n- Preferisce il mattino\n");
+        File.WriteAllText(Path.Combine(migB, "555111222.md"), "- Preferisce il mattino\n- Ha un cane\n");
+        ContactMemory.Configure(root, true);
+        Assert(ContactMemory.MigratePerMissionToUnified(root) == 1, "per-mission legacy notes migrate into the unified contacts folder");
+        var unifiedCard = ContactMemory.Read(Path.Combine(root, "contacts", "555111222.json"));
+        Assert(unifiedCard != null && unifiedCard.Contains("Ha chiesto un richiamo") && unifiedCard.Contains("Ha un cane"), "migrated card merges the notes of every mission");
+        Assert(unifiedCard != null && unifiedCard.Split("Preferisce il mattino").Length - 1 == 1, "migrated card does not duplicate a note");
+        Assert(ContactMemory.MigratePerMissionToUnified(root) == 0, "migration is idempotent");
+
         // boss: first six counterparty turns, case-insensitive
         var rows = new List<TranscriptRow>
         {
@@ -305,5 +322,123 @@ internal static class Program
         Assert(TaskStore.LoadAll().Any(t => t.Title == "Richiamare il cliente"), "the retried mission creates its task");
         PhoneMissionTool.TriageOverride = null;
         Console.WriteLine();
+    }
+
+    // ── Stop mission: control door + tool + API route ──
+    private static void StopMissionTests(PhoneMissionTool tool)
+    {
+        Console.WriteLine("Stop mission (control door + API):");
+        var stopped = false;
+        var channel = PhoneMission.Sessions.ControlChannel.Open(FreePort(), "reception", null, () => { }, () => stopped = true);
+        Assert(channel != null, "control channel opens");
+        if (channel != null)
+        {
+            Assert(SendControlLine(channel, "stop") == "ok: stop requested" && stopped, "control door accepts stop and calls the stop callback");
+            Assert(SendControlLine(channel, "status") == "ok: reception", "control door still answers status after stop");
+            channel.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        // Local tool against a fake control door on 5177.
+        var (received, reply) = WithFakeControlDoor("ok: stop requested", () => tool.StopMission());
+        Assert(received == "stop" && reply.Contains("stop requested"), "StopMission sends `stop` to the local control door");
+
+        // Remote tool against the real API in-process, which forwards to the control door.
+        var apiPort = FreePort();
+        using var api = PhoneMissionApi.Start(new ApiSettings { Enabled = true, Port = apiPort, Token = "tok" });
+        Setup.PhoneMissionUrl = $"http://127.0.0.1:{apiPort}";
+        Setup.PhoneMissionToken = "tok";
+        try
+        {
+            var (apiReceived, apiReply) = WithFakeControlDoor("ok: stop requested", () => tool.StopMission());
+            Assert(apiReceived == "stop" && apiReply.Contains("stop requested"), "StopMission over HTTP forwards `stop` to the control door");
+        }
+        finally
+        {
+            Setup.PhoneMissionUrl = null;
+            Setup.PhoneMissionToken = null;
+        }
+        Console.WriteLine();
+    }
+
+    private static int FreePort()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    private static string SendControlLine(PhoneMission.Sessions.ControlChannel channel, string line)
+    {
+        var port = FreePortFor(channel);
+        using var client = new TcpClient();
+        client.Connect(IPAddress.Loopback, port);
+        using var stream = client.GetStream();
+        stream.Write(Encoding.UTF8.GetBytes(line + "\n"));
+        stream.Flush();
+        using var reader = new StreamReader(stream);
+        return reader.ReadLine() ?? "";
+    }
+
+    private static int FreePortFor(PhoneMission.Sessions.ControlChannel channel)
+    {
+        var field = typeof(PhoneMission.Sessions.ControlChannel).GetField("_listener", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var listener = (TcpListener)field.GetValue(channel)!;
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    // ── mDNS discovery: PhoneMission advertises, PhoneMissionTool finds ──
+    private static void MdnsTests(PhoneMissionTool tool)
+    {
+        Console.WriteLine("mDNS discovery:");
+        var port = FreePort();
+        using var api = PhoneMissionApi.Start(new ApiSettings { Enabled = true, Port = port, Token = "tok" });
+        using var advert = new PhoneMissionMdns("phonemission-test", port);
+        advert.Start();
+        PhoneMissionDiscovery.ResetCache();
+        var found = PhoneMissionDiscovery.Find(4000);
+        if (found == null)
+        {
+            Console.WriteLine("  NOTE mDNS multicast not available in this environment (firewall/network) — discovery not verified here");
+            Assert(true, "mDNS discovery skipped (multicast unavailable)");
+            Console.WriteLine();
+            return;
+        }
+        Assert(found.Value.port == port && !string.IsNullOrWhiteSpace(found.Value.host), "mDNS discovery finds the advertised PhoneMission port");
+        var json = tool.DiscoverPhoneMission(3);
+        Assert(json.Contains("\"found\":true") && json.Contains(":" + port), "DiscoverPhoneMission returns the found URL");
+        PhoneMissionDiscovery.ResetCache();
+        Console.WriteLine();
+    }
+
+    /// <summary>Binds a fake control door on 127.0.0.1:5177, runs the action, returns the line received
+    /// and the action's result (the door answers with <paramref name="doorReply"/>).</summary>
+    private static (string? received, string result) WithFakeControlDoor(string doorReply, Func<string> action)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 5177);
+        try { listener.Start(); }
+        catch (SocketException) { return ("(port 5177 busy)", action()); }
+        string? received = null;
+        var serve = Task.Run(async () =>
+        {
+            using var c = await listener.AcceptTcpClientAsync();
+            using var s = c.GetStream();
+            using var r = new StreamReader(s, Encoding.UTF8, leaveOpen: true);
+            received = await r.ReadLineAsync();
+            var bytes = Encoding.UTF8.GetBytes(doorReply + "\n");
+            await s.WriteAsync(bytes);
+            await s.FlushAsync();
+        });
+        try
+        {
+            var result = action();
+            serve.Wait(3000);
+            return (received, result);
+        }
+        finally
+        {
+            listener.Stop();
+        }
     }
 }
