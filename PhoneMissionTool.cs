@@ -7,37 +7,42 @@ using AIOrchestrator.Tasks;
 
 namespace AIOrchestrator.API;
 
+/// <summary>Whether a PhoneMission mission answers a call or places one.</summary>
+public enum PhoneMissionMode
+{
+    /// <summary>The mission answers an incoming call.</summary>
+    Incoming,
+    /// <summary>The mission places a call to a target number.</summary>
+    Outgoing
+}
+
 /// <summary>
-/// The PhoneMission plugin: lets the agent see and drive PhoneMission (list missions, read one,
-/// create a mission — also remotely — start one on the reception, read the finished missions with
-/// their transcript and purpose) and polls finished missions in the background, triaging each
-/// transcript into a task (see <see cref="PollAsync"/>).
-///
-/// The connection is local when PhoneMission runs on this machine (<c>PHONEMISSION_ROOT</c> /
-/// <see cref="Setup.PhoneMissionRoot"/>), or remote when <see cref="Setup.PhoneMissionUrl"/> is
-/// set (PhoneMission's LAN API, <c>PhoneMission:Api</c>, optional <see cref="Setup.PhoneMissionToken"/>).
-/// The background poll is a source of <see cref="BackgroundLoops"/>: it runs only during a quiet
-/// period with no agent working, and the triage is one sequential LLM call per mission.
+/// PhoneMission: list, read, create, start and stop missions, read the finished missions with their
+/// purpose and transcript, and find PhoneMission on the local network.
 /// </summary>
-[ToolPurpose(ToolPurpose.Other)]
+[ToolPurpose(ToolPurpose.Telephony)]
 public class PhoneMissionTool : BaseAgentTool
 {
+    // Connection: local when PhoneMission runs on this machine (PHONEMISSION_ROOT /
+    // Setup.PhoneMissionRoot), remote when Setup.PhoneMissionUrl is set (PhoneMission's LAN API,
+    // optional Setup.PhoneMissionToken), otherwise discovered with mDNS. The background poll is a
+    // BackgroundLoops source: it runs only during a quiet period, one sequential LLM call per mission.
+
     /// <summary>Background poll interval in seconds (default 60).</summary>
-    public static int PollSeconds { get; set; } = 60;
+    internal static int PollSeconds { get; set; } = 60;
 
     /// <summary>Test seam: replaces the LLM triage of a finished mission (index, entry, token) →
     /// raw JSON answer.</summary>
-    public static Func<int, CompletedEntry, CancellationToken, Task<string?>>? TriageOverride { get; set; }
+    internal static Func<int, CompletedEntry, CancellationToken, Task<string?>>? TriageOverride { get; set; }
 
     /// <summary>Model provider for the triage (default: the scheduler provider or the configured one).</summary>
-    public static string? Provider { get; set; }
+    internal static string? Provider { get; set; }
 
     static PhoneMissionTool() => RegisterBackgroundSource();
 
     /// <summary>Registers the completed-missions poll with <see cref="BackgroundLoops"/>
-    /// (idempotent by source name). Hosts may call it at startup; the static constructor calls it
-    /// when the plugin type is first loaded.</summary>
-    public static void RegisterBackgroundSource()
+    /// (idempotent by source name); the static constructor calls it when the plugin type is first loaded.</summary>
+    internal static void RegisterBackgroundSource()
     {
         if (!Setup.BackgroundLoopsEnabled) return;
         BackgroundLoops.RegisterSource("PhoneMissionTool", PollSeconds, _ => PollAsync(CancellationToken.None));
@@ -53,8 +58,18 @@ public class PhoneMissionTool : BaseAgentTool
     /// <returns>A JSON array of mission summaries, or an "Error: ..." message.</returns>
     public string ListMissions()
     {
-        try { return PhoneMissionClient.ListMissionsAsync(CancellationToken.None).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return $"Error: cannot list missions ({ex.Message})"; }
+        Log.LogStep("PhoneMissionTool.ListMissions: entry");
+        try
+        {
+            var result = ErrorAware(PhoneMissionClient.ListMissionsAsync(CancellationToken.None).GetAwaiter().GetResult());
+            Log.LogStep($"PhoneMissionTool.ListMissions: returned {result.Length} characters");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool.ListMissions: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot list missions ({ex.Message})";
+        }
     }
 
     /// <summary>
@@ -64,104 +79,163 @@ public class PhoneMissionTool : BaseAgentTool
     /// <returns>The mission as JSON, or an "Error: ..." message when not found.</returns>
     public string GetMission(string name)
     {
-        try { return PhoneMissionClient.GetMissionAsync(name, CancellationToken.None).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return $"Error: cannot read mission '{name}' ({ex.Message})"; }
-    }
-
-    /// <summary>
-    /// Creates a new PhoneMission mission folder (locally or on the remote PhoneMission). Use it for a
-    /// mission to make a call in a second time: mode "outgoing" with a target number, an ephemeral
-    /// purpose. The mission is created only — call start_mission to run it.
-    /// </summary>
-    /// <param name="name">Folder name of the mission (letters, digits, dashes).</param>
-    /// <param name="purpose">The mission's purpose (recommended; shown with the transcript so the task knows the goal).</param>
-    /// <param name="role">The character's role (role.md): who it is and how it speaks.</param>
-    /// <param name="context">The context (context.md): what it must know before the call.</param>
-    /// <param name="prompt">Optional opening instruction (prompt.md).</param>
-    /// <param name="mode">"incoming" (default) or "outgoing".</param>
-    /// <param name="targets">Optional JSON array of targets for an outgoing mission, e.g. [{"number":"+393331234567","name":"Mario Rossi"}].</param>
-    /// <param name="automaticContext">Whether the bridge may inject deterministic contact context during the call (default true).</param>
-    /// <returns>The created mission as JSON, or an "Error: ..." message.</returns>
-    public string CreateMission(string name, string purpose, string role, string context, string prompt = "", string mode = "incoming", string targets = "", bool automaticContext = true)
-    {
+        Log.LogStep($"PhoneMissionTool.GetMission: name='{name}'");
         try
         {
-            return PhoneMissionClient.CreateMissionAsync(name, purpose, role, context, prompt, mode, targets, automaticContext, CancellationToken.None).GetAwaiter().GetResult();
+            var result = ErrorAware(PhoneMissionClient.GetMissionAsync(name, CancellationToken.None).GetAwaiter().GetResult());
+            Log.LogStep($"PhoneMissionTool.GetMission: returned {result.Length} characters");
+            return result;
         }
         catch (Exception ex)
         {
+            Log.LogStep($"PhoneMissionTool.GetMission: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot read mission '{name}' ({ex.Message})";
+        }
+    }
+
+    /// <summary>
+    /// Creates a new PhoneMission mission. Use it for a mission to make a call in a second time:
+    /// outgoing with a target number and an ephemeral purpose. The mission is created only — call
+    /// start_mission to run it.
+    /// </summary>
+    /// <param name="name">Folder name of the mission (letters, digits, dashes).</param>
+    /// <param name="purpose">The mission's purpose (recommended; shown with the transcript so the task knows the goal).</param>
+    /// <param name="role">The character's role: who it is and how it speaks.</param>
+    /// <param name="context">What the character must know before the call.</param>
+    /// <param name="prompt">Optional opening instruction.</param>
+    /// <param name="mode">Whether the mission answers a call (incoming, default) or places one (outgoing).</param>
+    /// <param name="targets">Optional JSON array of targets for an outgoing mission, e.g. [{"number":"+393331234567","name":"Mario Rossi"}].</param>
+    /// <param name="automaticContext">Whether contact context may be provided during the call (default true).</param>
+    /// <returns>The created mission as JSON, or an "Error: ..." message.</returns>
+    public string CreateMission(string name, string purpose, string role, string context, string prompt = "", PhoneMissionMode mode = PhoneMissionMode.Incoming, string targets = "", bool automaticContext = true)
+    {
+        Log.LogStep($"PhoneMissionTool.CreateMission: name='{name}', mode={mode}");
+        try
+        {
+            var modeText = mode == PhoneMissionMode.Outgoing ? nameof(PhoneMissionMode.Outgoing).ToLowerInvariant() : nameof(PhoneMissionMode.Incoming).ToLowerInvariant();
+            var result = ErrorAware(PhoneMissionClient.CreateMissionAsync(name, purpose, role, context, prompt, modeText, targets, automaticContext, CancellationToken.None).GetAwaiter().GetResult());
+            if (result.StartsWith("Error:", StringComparison.Ordinal)) { Log.LogStep($"PhoneMissionTool.CreateMission: failed — {result}"); return result; }
+            Log.LogStep($"PhoneMissionTool.CreateMission: created '{name}'");
+            return JsonSerializer.Serialize(new { created = name }, ClientJson);
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool.CreateMission: failed — {ex.GetType().Name}: {ex.Message}");
             return $"Error: cannot create mission '{name}' ({ex.Message})";
         }
     }
 
     /// <summary>
-    /// Starts a mission on the running PhoneMission reception (the control door): answers the next
-    /// call with it, or dials the number when given. Use it for a disposable callback mission created
-    /// to give a person an answer.
+    /// Starts a mission on the running PhoneMission reception: answers the next call with it, or
+    /// dials the number when given. Use it for a disposable callback mission created to give a
+    /// person an answer.
     /// </summary>
     /// <param name="name">The mission folder name to start.</param>
     /// <param name="number">Optional number to dial (outgoing); omit to answer the next incoming call.</param>
     /// <returns>The PhoneMission reply as JSON, or an "Error: ..." message.</returns>
     public string StartMission(string name, string number = "")
     {
-        try { return PhoneMissionClient.StartMissionAsync(name, number, CancellationToken.None).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return $"Error: cannot start mission '{name}' ({ex.Message})"; }
+        Log.LogStep($"PhoneMissionTool.StartMission: name='{name}', number='{number}'");
+        try
+        {
+            var result = ErrorAware(PhoneMissionClient.StartMissionAsync(name, number, CancellationToken.None).GetAwaiter().GetResult());
+            Log.LogStep($"PhoneMissionTool.StartMission: {result}");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool.StartMission: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot start mission '{name}' ({ex.Message})";
+        }
     }
 
     /// <summary>
-    /// Stops the session running on the PhoneMission reception (the control door): the call is ended
-    /// cleanly and the reception stays up, waiting for the next call.
+    /// Stops the session running on the PhoneMission reception: the call is ended cleanly and the
+    /// reception stays up, waiting for the next call.
     /// </summary>
     /// <returns>The PhoneMission reply as JSON, or an "Error: ..." message.</returns>
     public string StopMission()
     {
-        try { return PhoneMissionClient.StopMissionAsync(CancellationToken.None).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return $"Error: cannot stop the running mission ({ex.Message})"; }
+        Log.LogStep("PhoneMissionTool.StopMission: entry");
+        try
+        {
+            var result = ErrorAware(PhoneMissionClient.StopMissionAsync(CancellationToken.None).GetAwaiter().GetResult());
+            Log.LogStep($"PhoneMissionTool.StopMission: {result}");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool.StopMission: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot stop the running mission ({ex.Message})";
+        }
     }
 
     /// <summary>
-    /// Searches the local network with mDNS for a PhoneMission LAN API (_phonemission._tcp) and
-    /// returns its URL. Use it when PhoneMission runs on another machine and no URL is configured.
+    /// Searches the local network for a PhoneMission API and returns its URL. Use it when
+    /// PhoneMission runs on another machine and no URL is configured.
     /// </summary>
     /// <param name="timeoutSeconds">How long to wait for an answer, in seconds (default 3).</param>
     /// <returns>JSON {found, url}, or an "Error: ..." message.</returns>
     public string DiscoverPhoneMission(int timeoutSeconds = 3)
     {
+        Log.LogStep($"PhoneMissionTool.DiscoverPhoneMission: timeout={timeoutSeconds}s");
         try
         {
             PhoneMissionDiscovery.ResetCache();
             var found = PhoneMissionDiscovery.Find(Math.Max(1, timeoutSeconds) * 1000);
-            return JsonSerializer.Serialize(new
+            var result = JsonSerializer.Serialize(new
             {
                 found = found != null,
                 url = found == null ? null : $"http://{found.Value.host}:{found.Value.port}"
             }, ClientJson);
+            Log.LogStep($"PhoneMissionTool.DiscoverPhoneMission: {result}");
+            return result;
         }
         catch (Exception ex)
         {
-            return $"Error: mDNS search failed ({ex.Message})";
+            Log.LogStep($"PhoneMissionTool.DiscoverPhoneMission: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: the network search failed ({ex.Message})";
         }
     }
 
     /// <summary>
-    /// Returns the PhoneMission status: root folder, contacts layout, API address when remote.
+    /// Returns the PhoneMission status: name, contacts layout, and whether PhoneMission is reached
+    /// remotely.
     /// </summary>
-    /// <returns>The status as JSON.</returns>
+    /// <returns>The status as JSON, or an "Error: ..." message.</returns>
     public string GetStatus()
     {
-        try { return PhoneMissionClient.StatusAsync(CancellationToken.None).GetAwaiter().GetResult(); }
-        catch (Exception ex) { return $"Error: cannot read PhoneMission status ({ex.Message})"; }
+        Log.LogStep("PhoneMissionTool.GetStatus: entry");
+        try
+        {
+            var raw = ErrorAware(PhoneMissionClient.StatusAsync(CancellationToken.None).GetAwaiter().GetResult());
+            if (raw.StartsWith("Error:", StringComparison.Ordinal)) return raw;
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            var name = root.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : "PhoneMission";
+            var unified = root.TryGetProperty("unifiedContacts", out var u) && u.ValueKind is JsonValueKind.True or JsonValueKind.False && u.GetBoolean();
+            var remote = root.TryGetProperty("remote", out var r) && r.ValueKind == JsonValueKind.True;
+            var result = JsonSerializer.Serialize(new { name, unifiedContacts = unified, remote }, ClientJson);
+            Log.LogStep($"PhoneMissionTool.GetStatus: {result}");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool.GetStatus: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot read the PhoneMission status ({ex.Message})";
+        }
     }
 
     /// <summary>
-    /// Returns the finished missions recorded in missions_completed.json (newest last), with the
-    /// mission purpose and — when includeConversation is true — the conversation text of each.
+    /// Returns the finished missions (newest last) with their purpose and — when
+    /// includeConversation is true — the conversation text of each.
     /// </summary>
     /// <param name="limit">How many of the most recent missions to return (default 10).</param>
-    /// <param name="includeConversation">Include the transcript text (default true).</param>
+    /// <param name="includeConversation">Include the conversation text (default true).</param>
     /// <returns>A JSON array of finished missions, or an "Error: ..." message.</returns>
     public string GetCompletedMissions(int limit = 10, bool includeConversation = true)
     {
+        Log.LogStep($"PhoneMissionTool.GetCompletedMissions: limit={limit}, includeConversation={includeConversation}");
         try
         {
             var entries = PhoneMissionClient.GetCompletedAsync(CancellationToken.None).GetAwaiter().GetResult();
@@ -184,16 +258,37 @@ public class PhoneMissionTool : BaseAgentTool
                     entry.CallerTurns,
                     entry.IsBoss,
                     entry.Note,
-                    conversationFile = entry.ConversationFile,
                     conversation
                 });
             }
-            return JsonSerializer.Serialize(result, ClientJson);
+            var json = JsonSerializer.Serialize(result, ClientJson);
+            Log.LogStep($"PhoneMissionTool.GetCompletedMissions: returned {result.Count} mission(s)");
+            return json;
         }
         catch (Exception ex)
         {
-            return $"Error: cannot read completed missions ({ex.Message})";
+            Log.LogStep($"PhoneMissionTool.GetCompletedMissions: failed — {ex.GetType().Name}: {ex.Message}");
+            return $"Error: cannot read the finished missions ({ex.Message})";
         }
+    }
+
+    /// <summary>Turns a JSON {"error": "..."} answer into an "Error: ..." return (the checklist
+    /// requires failures to start with "Error:"), leaving any other JSON untouched.</summary>
+    private static string ErrorAware(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return "Error: empty answer from PhoneMission.";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+            {
+                var detail = doc.RootElement.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String ? " — " + d.GetString() : "";
+                return "Error: " + error.GetString() + detail;
+            }
+        }
+        catch (JsonException) { /* not JSON: return as it is */ }
+        return json;
     }
 
     internal static readonly JsonSerializerOptions ClientJson = new()
@@ -269,7 +364,8 @@ public class PhoneMissionTool : BaseAgentTool
 
     internal static TriageResult? ParseTriage(string answer)
     {
-        var json = StripFence(answer);
+        var json = answer ?? "";
+        Utility.RemoveFencesEncapsulationAndFixTrim(ref json);
         try
         {
             var result = JsonSerializer.Deserialize<TriageResult>(json, ClientJson);

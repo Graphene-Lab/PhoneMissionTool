@@ -22,6 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tool checklist compliance
+        shell: bash
+        run: |
+          # Mandatory gate (AIOrchestrator/API/TOOL_CHECKLIST.md): the plugin ships
+          # CHECKLIST_COMPLIANCE.md and it is not older than the last tool source change.
+          test -f CHECKLIST_COMPLIANCE.md || { echo "::error::CHECKLIST_COMPLIANCE.md is missing — run AIOrchestrator/API/TOOL_CHECKLIST.md and commit the file"; exit 1; }
+          src=$(git log -1 --format=%ct -- '*.cs' ':!**/*.Tests/**' ':!**/obj/**' ':!**/bin/**' 2>/dev/null || echo 0)
+          doc=$(git log -1 --format=%ct -- CHECKLIST_COMPLIANCE.md 2>/dev/null || echo 0)
+          if [ -n "$src" ] && [ "$src" -gt "$doc" ]; then echo "::error::CHECKLIST_COMPLIANCE.md is older than the last tool source change — re-run AIOrchestrator/API/TOOL_CHECKLIST.md and update it"; exit 1; fi
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'

@@ -1,0 +1,62 @@
+# PhoneMissionTool — TOOL_CHECKLIST Compliance
+
+Checked 2026-12-26 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
+
+## Release and layout
+
+- OK — `PhoneMissionTool.csproj` uses the date-based `1.yy.MM.dd` version expression.
+- OK — both channels: `publish.yml` packs `Graphene.PhoneMissionTool` on a `v*` tag, `plugin-release.yml` publishes the host plugin zip on the same tag.
+- Open — not yet listed in the public store (`Graphene-Lab/AgentBridge-PluginStore`, `v1/plugins.json`): the entry is added with the first published release (waiting for the nuget.org trusted-publishing policy for this repository).
+- OK — AIOrchestrator is referenced at sibling level (`..\AIOrchestrator\AIOrchestrator.csproj`, conditional) with the `Graphene.AIOrchestrator` package fallback; nothing is copied.
+- OK — `plugin-release.yml` strips the AIOrchestrator closure from the zip; the plugin folder never carries `AIOrchestrator.dll` or its dependency graph.
+- OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`); mission files belong to PhoneMission and are not written by the tool.
+- OK — no process working-directory use: the local root comes from `PHONEMISSION_ROOT` / `Setup.PhoneMissionRoot`, the remote URL from `Setup.PhoneMissionUrl`, otherwise mDNS discovery.
+
+## Agent-facing descriptions
+
+- OK — method descriptions state the outcome only (no control door, no mDNS, no file names, no local/remote mechanism).
+- OK — descriptions are minimal (one summary line, details only in `<param>`/`<returns>`).
+- OK — methods say what they do, not how.
+- OK — nothing mentions a sandbox or a virtual path.
+- N/A — the tool exposes no file paths to the agent (mission files stay inside PhoneMission; the state file is internal).
+- OK — every public method has `<summary>`, `<param>` and `<returns>` covering parameters and errors.
+- OK — the class summary is a one-line competency plus the cross-method rule; it does not explain methods.
+- OK — no redundancy between summary and parameter docs.
+- OK — each XML documentation line is one continuous source line.
+- OK — formats are specified: the targets parameter is a JSON array example, timeoutSeconds is in seconds, mission results carry ISO 8601 dates.
+- OK — `mode` is the `PhoneMissionMode` enum (`Incoming`, `Outgoing`), converted with `nameof(...)`.
+- OK — `name` parameters point at `list_missions`/`create_mission` for the values they expect.
+- OK — method references in descriptions use natural names (the analyzer normalizes them).
+- OK — runtime errors do not hardcode PascalCase method names.
+- OK — every failure starts with `Error:` and says what to fix (`ErrorAware` converts PhoneMission JSON errors).
+- N/A — no `[[name]]` dynamic placeholders.
+
+## Surface and file safety
+
+- OK — only the eight agent operations are public; the background registration, poll interval, provider and test seams are internal.
+- OK — the only path the tool resolves is its own state file, through `SandboxPath.Resolve("/.phonemission")`.
+- OK — no public method exposes credentials, configuration or host paths (status, create and completed results carry no host path; the API token is never a parameter).
+
+## Code and conventions
+
+- OK — class `PhoneMissionTool`, package `Graphene.PhoneMissionTool`.
+- OK — public methods are declared directly on the class; the only inherited public member is `LoadSkill`.
+- OK — every public method calls `Log.LogStep` on entry and on outcome/failure.
+- OK — derives from `BaseAgentTool`; `IFileTool` is not implemented (no file handling).
+- OK — `[ToolPurpose(ToolPurpose.Telephony)]` declares the telephone-call work; `ToolPurpose.Telephony` was added to `API/ToolPurpose.cs` and to the list in `AGENT_TOOLS_GUIDE.md` in the same change.
+- OK — `GenerateDocumentationFile=True`; the XML file travels beside the assembly.
+
+## Standardized support
+
+- N/A — the tool does not describe or preview file content, so `FileManager.GetFileInfo` is not applicable.
+- N/A — the tool creates or modifies no sandbox file (only its internal poll watermark), so `GitSupport.Snapshot` is not applicable.
+- N/A — no sandbox file operation, so no `FileEvents.Raise`.
+- N/A — no file is created or modified by a method, so there is no path to return.
+- OK — the LLM triage answer is cleaned with `Utility.RemoveFencesEncapsulationAndFixTrim` before parsing.
+- N/A — no HTML or SVG output.
+- N/A — no language detection.
+- OK — the state path is resolved with `SandboxPath.Resolve`; mission paths stay inside PhoneMission and are never returned.
+
+## Completion
+
+- OK — this repository-root file records every TOOL_CHECKLIST point and is kept current: `publish.yml` and `plugin-release.yml` fail when it is missing or older than the last tool source change.

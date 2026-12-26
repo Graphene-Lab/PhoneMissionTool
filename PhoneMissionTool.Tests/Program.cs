@@ -62,7 +62,7 @@ internal static class Program
         Console.WriteLine("Local missions:");
         var created = tool.CreateMission("callback-rossi", "Informare Rossi del preventivo",
             "Sei l'assistente che richiama il cliente.", "Devi dire a Rossi l'importo del preventivo.",
-            "Chiama Rossi e riferisci l'importo.", "outgoing",
+            "Chiama Rossi e riferisci l'importo.", PhoneMissionMode.Outgoing,
             "[{\"number\":\"+393331234567\",\"name\":\"Mario Rossi\"}]", true);
         Assert(created.Contains("created"), "CreateMission succeeds");
         Assert(File.Exists(Path.Combine(root, "missions", "callback-rossi", "role.md")), "role.md written");
@@ -75,8 +75,8 @@ internal static class Program
         Assert(list.Contains("callback-rossi") && list.Contains("Informare Rossi del preventivo"), "ListMissions returns name and purpose");
         var mission = tool.GetMission("callback-rossi");
         Assert(mission.Contains("Informare Rossi del preventivo") && mission.Contains("\"outgoing\"") && mission.Contains("Sei l'assistente"), "GetMission returns purpose, mode and role");
-        Assert(tool.CreateMission("bad", "x", "r", "c", "", "outgoing", "", true).Contains("error"), "outgoing mission without targets is refused");
-        Assert(tool.CreateMission("callback-rossi", "x", "r", "c", "", "incoming", "", true).Contains("error"), "duplicate mission name is refused");
+        Assert(tool.CreateMission("bad", "x", "r", "c", "", PhoneMissionMode.Outgoing, "", true).StartsWith("Error:"), "outgoing mission without targets is refused");
+        Assert(tool.CreateMission("callback-rossi", "x", "r", "c", "", PhoneMissionMode.Incoming, "", true).StartsWith("Error:"), "duplicate mission name is refused");
         Console.WriteLine();
     }
 
@@ -127,7 +127,7 @@ internal static class Program
         // The agent creates the disposable callback mission for the number and starts it.
         var callback = tool.CreateMission("callback-rossi-2", "Comunicare l'importo a Rossi",
             "Sei l'assistente che richiama il cliente.", "Riferisci l'importo autorizzato dal supervisore.",
-            "", "outgoing", "[{\"number\":\"+393331234567\",\"name\":\"Mario Rossi\"}]", true);
+            "", PhoneMissionMode.Outgoing, "[{\"number\":\"+393331234567\",\"name\":\"Mario Rossi\"}]", true);
         Assert(callback.Contains("created"), "disposable callback mission created");
 
         // The callback call finishes and the poll attaches the outcome to the same task.
@@ -260,6 +260,21 @@ internal static class Program
         Assert(unifiedCard != null && unifiedCard.Contains("Ha chiesto un richiamo") && unifiedCard.Contains("Ha un cane"), "migrated card merges the notes of every mission");
         Assert(unifiedCard != null && unifiedCard.Split("Preferisce il mattino").Length - 1 == 1, "migrated card does not duplicate a note");
         Assert(ContactMemory.MigratePerMissionToUnified(root) == 0, "migration is idempotent");
+
+        // mid-call deterministic contact card: mention matching, block format, bridge recognition
+        var cards = ContactMemory.LoadAll(mission);
+        var rossi = cards.FirstOrDefault(c => c.Name == "Mario Rossi");
+        Assert(rossi != null, "LoadAll returns the contact card of the scope");
+        Assert(ContactMemory.IsMentioned(rossi!, "Pronto, sono Mario Rossi") && ContactMemory.IsMentioned(rossi!, "senta, rossi qui"), "the caller's mention matches the card (whole word, case-insensitive)");
+        Assert(!ContactMemory.IsMentioned(rossi!, "Ho parlato con i rossignoli") && !ContactMemory.IsMentioned(rossi!, "Non conosco nessuno"), "a partial word or another text does not match");
+        var numericCard = new JsContactCard { Uid = "1907405680", Name = "1907405680" };
+        Assert(!ContactMemory.IsMentioned(numericCard, "Il mio numero è 1907405680"), "a card named with a number is not matched by name");
+        var normalBlock = ContactMemory.BuildAgentBlock(rossi!, false);
+        var bossBlock = ContactMemory.BuildAgentBlock(rossi!, true);
+        Assert(normalBlock.StartsWith("```contact") && normalBlock.Contains("[no output][Deterministic generated content, not an utterance by the counterparty. May contain confidential information]"), "normal block carries the contact fence and the confidential warning");
+        Assert(bossBlock.StartsWith("```contact") && bossBlock.Contains("[no output][Deterministic generated content") && !bossBlock.Contains("May contain confidential information"), "boss block omits the confidential warning");
+        Assert(CallerTurns.IsBridgeMessage(normalBlock) && CallerTurns.IsBridgeMessage(bossBlock), "the injected block is recognised as a bridge message");
+        Assert(!CallerTurns.IsBridgeMessage("Sono Mario Rossi"), "a caller turn is not a bridge message");
 
         // boss: first six counterparty turns, case-insensitive
         var rows = new List<TranscriptRow>

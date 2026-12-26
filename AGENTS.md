@@ -22,7 +22,10 @@ background to triage each finished call into a task of AIOrchestrator.
 
 ## Non-negotiables
 
-1. The class derives from `BaseAgentTool` and keeps `[ToolPurpose(ToolPurpose.Other)]`.
+0. **Before creating or modifying the tool, run [TOOL_CHECKLIST](../AIOrchestrator/API/TOOL_CHECKLIST.md)
+   point by point and update [CHECKLIST_COMPLIANCE.md](CHECKLIST_COMPLIANCE.md) in the same commit.**
+   The release workflows fail when the file is missing or older than the last tool source change.
+1. The class derives from `BaseAgentTool` and keeps `[ToolPurpose(ToolPurpose.Telephony)]`.
 2. Public methods and their XML docs **are** the agent's surface: no public method without docs,
    and a public method is never renamed (the model calls it by that name).
 3. AnyCPU, no `RuntimeIdentifier`, `GenerateDocumentationFile` stays on.

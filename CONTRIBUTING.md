@@ -7,13 +7,15 @@ lists the rules a change must respect.
 ## AIOrchestrator contract
 
 The plugin must remain compatible with the rules in `AGENT_TOOLS_GUIDE.md` of the AIOrchestrator
-project (sibling checkout: `../AIOrchestrator/API/AGENT_TOOLS_GUIDE.md`). Whoever modifies the tool
-must follow the checklist in `TOOL_CHECKLIST.md` of the AIOrchestrator project
-(`../AIOrchestrator/API/TOOL_CHECKLIST.md`).
+project (sibling checkout: `../AIOrchestrator/API/AGENT_TOOLS_GUIDE.md`). Whoever creates or
+modifies the tool **must run the checklist** in `TOOL_CHECKLIST.md` of the AIOrchestrator project
+(`../AIOrchestrator/API/TOOL_CHECKLIST.md`) point by point and **commit the updated
+`CHECKLIST_COMPLIANCE.md` in the same change**. The release workflows (`publish.yml`,
+`plugin-release.yml`) fail when the file is missing or older than the last tool source change.
 
 ## Rules for this plugin
 
-- The class derives from `BaseAgentTool` and keeps `[ToolPurpose(ToolPurpose.Other)]`.
+- The class derives from `BaseAgentTool` and keeps `[ToolPurpose(ToolPurpose.Telephony)]`.
 - Public methods and their XML docs **are** the agent's surface: no public method without docs,
   and a public method is never renamed (the model calls it by that name).
 - AnyCPU, no `RuntimeIdentifier`, `GenerateDocumentationFile` stays on.
