@@ -52,6 +52,7 @@ internal static class Program
         PhoneMissionSimulationTests(tool, root);
         StopMissionTests(tool);
         MdnsTests(tool);
+        PairingTests();
 
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
@@ -401,6 +402,22 @@ internal static class Program
         var field = typeof(PhoneMission.Sessions.ControlChannel).GetField("_listener", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         var listener = (TcpListener)field.GetValue(channel)!;
         return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    // ── Team To Do pairing: the QR host must be the LAN address, not a Tailscale or link-local one ──
+    private static void PairingTests()
+    {
+        Console.WriteLine("Team To Do pairing:");
+        var method = typeof(PhoneMissionToolPairing).GetMethod("HostAddress", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var host = method.Invoke(null, null) as string;
+        var ok = IPAddress.TryParse(host, out var ip);
+        if (ok && !IPAddress.IsLoopback(ip!))
+        {
+            var b = ip!.GetAddressBytes();
+            ok = !(b[0] == 169 && b[1] == 254) && !(b[0] == 100 && b[1] >= 64 && b[1] <= 127);
+        }
+        Assert(ok, "pairing host is a LAN address (not link-local or CGNAT/Tailscale)");
+        Console.WriteLine();
     }
 
     // ── mDNS discovery: PhoneMission advertises, PhoneMissionTool finds ──

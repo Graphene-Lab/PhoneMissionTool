@@ -98,16 +98,36 @@ internal static class PhoneMissionToolPairing
     {
         try
         {
+            // The source address of the default route: the LAN interface the phone can reach.
+            using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            probe.Connect("8.8.8.8", 53);
+            if (probe.LocalEndPoint is IPEndPoint { Address: var route } && IsLan(route))
+                return route.ToString();
+        }
+        catch { }
+        try
+        {
             foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
                 foreach (var ua in nic.GetIPProperties().UnicastAddresses)
-                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ua.Address))
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork && IsLan(ua.Address))
                         return ua.Address.ToString();
             }
         }
         catch { }
         return "127.0.0.1";
+    }
+
+    // Loopback, link-local (169.254/16) and CGNAT (100.64/10, e.g. Tailscale) are not reachable
+    // from a phone on the LAN.
+    private static bool IsLan(IPAddress address)
+    {
+        if (IPAddress.IsLoopback(address)) return false;
+        var b = address.GetAddressBytes();
+        if (b[0] == 169 && b[1] == 254) return false;
+        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+        return true;
     }
 
     private static async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
