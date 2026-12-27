@@ -36,6 +36,9 @@
 
   <ItemGroup>
     <Compile Remove="PhoneMissionTool.Tests\**\*.cs" />
+    <!-- CI checks out Graphene-Lab/team-to-do inside the workspace (team-to-do/): its sources
+         belong to the referenced project, not to this one. -->
+    <Compile Remove="team-to-do\**\*.cs" />
   </ItemGroup>
 
   <ItemGroup>
