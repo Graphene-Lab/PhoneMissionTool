@@ -64,6 +64,11 @@ internal static class MultiSessionTests
         ClosedTaskCannotBeReassigned();
         FailureComment();
         StaleEntryIsDropped();
+        RunWithoutChanges();
+        BossCommentWhileRunning();
+        AttachmentsMirror();
+        ChatWithTheBoss();
+        ProgressEntriesArePruned();
 
         PhoneMissionToolTeamToDo.UtcNow = () => DateTime.UtcNow;
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
@@ -430,6 +435,159 @@ internal static class MultiSessionTests
             "un nuovo task locale prende il posto di quello cancellato");
     }
 
+    private static void RunWithoutChanges()
+    {
+        Scenario("Giro concluso senza salvare il task: il boss vede comunque un commento");
+        NewWorld();
+        var task = NewTask("Verifica archivio");
+        PumpUntil(() => _worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        MirrorTick();
+        var localId = LocalFor(task.TaskId)!.Id;
+        Advance(TimeSpan.FromMinutes(1));
+        Run(localId, "## Cosa è stato fatto\nPrimo controllo.");
+        Assert(AgentComments(task.TaskId).Count == 1, "primo giro commentato");
+
+        // The scheduler signals the end of a run that did not save the task (RunUpdated not raised).
+        Advance(TimeSpan.FromMinutes(2));
+        TaskSchedulerService.NotifyRunCompletedForTests(localId);
+        MirrorTick();
+        var comments = AgentComments(task.TaskId);
+        Assert(comments.Count == 2 && comments[0].Body.Contains("Agent update") && comments[0].Body.Contains("without changes"),
+            "un giro senza modifiche produce un commento che lo dice");
+
+        Advance(TimeSpan.FromMinutes(2));
+        MirrorTick();
+        Assert(AgentComments(task.TaskId).Count == 2, "lo stesso avviso non si ripete");
+    }
+
+    private static void BossCommentWhileRunning()
+    {
+        Scenario("Commento del boss mentre il task è in esecuzione: tirato dopo la fine del giro");
+        NewWorld();
+        var task = NewTask("Preparare riunione");
+        PumpUntil(() => _worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        MirrorTick();
+        var localId = LocalFor(task.TaskId)!.Id;
+
+        _boss.AddComment(task.TaskId, "Invita anche Bianchi.");
+        PumpUntil(() => _worker.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Any(c => c.AuthorId == "1"));
+        TaskSchedulerService.SetCurrentTaskIdForTests(localId);
+        try
+        {
+            MirrorTick();
+            Assert(!LocalFor(task.TaskId)!.Body.Contains("Invita anche Bianchi."),
+                "durante il giro il commento non viene copiato nel corpo");
+        }
+        finally
+        {
+            TaskSchedulerService.SetCurrentTaskIdForTests(null);
+        }
+
+        MirrorTick();
+        Assert(LocalFor(task.TaskId)!.Body.Contains("Invita anche Bianchi."),
+            "finito il giro il commento entra nel corpo");
+    }
+
+    private static void AttachmentsMirror()
+    {
+        Scenario("File del task: allegati in Team To Do una volta, solo se nuovi o cambiati");
+        NewWorld();
+        var task = NewTask("Preparare preventivo");
+        PumpUntil(() => _worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        MirrorTick();
+        var localId = LocalFor(task.TaskId)!.Id;
+
+        var docs = Path.Combine(SandboxPath.Root, "preventivi");
+        Directory.CreateDirectory(docs);
+        var file = Path.Combine(docs, "preventivo.pdf");
+        File.WriteAllBytes(file, new byte[] { 0x25, 0x50, 0x44, 0x46, 1, 2, 3 });
+
+        Advance(TimeSpan.FromMinutes(1));
+        var record = TaskStore.Load(localId)!;
+        record.Files = new List<string> { "preventivi/preventivo.pdf" };
+        record.Body = "## Cosa è stato fatto\nPreparato il preventivo in PDF.";
+        record.Updated = TaskStore.Iso(_now);
+        TaskStore.Save(record, out _);
+        TaskStore.NotifyRunUpdated(record);
+        MirrorTick();
+        PumpUntil(() => _boss.State.Tasks.First(t => t.TaskId == task.TaskId).Attachments.Count == 1);
+        var bossTask = _boss.State.Tasks.First(t => t.TaskId == task.TaskId);
+        Assert(bossTask.Attachments.Count == 1 && bossTask.Attachments[0].FileName == "preventivo.pdf" &&
+               bossTask.Attachments[0].FileType == "pdf", "il PDF arriva tra gli allegati del task");
+        Assert(bossTask.Attachments[0].ContentBase64 != null &&
+               Convert.FromBase64String(bossTask.Attachments[0].ContentBase64).Length == 7, "il contenuto arriva intero");
+
+        Advance(TimeSpan.FromMinutes(2));
+        Run(localId, "## Cosa è stato fatto\nPreventivo rivisto con il cliente.");
+        Assert(_boss.State.Tasks.First(t => t.TaskId == task.TaskId).Attachments.Count == 1,
+            "lo stesso file non viene riallegato al giro dopo");
+
+        Advance(TimeSpan.FromMinutes(2));
+        File.WriteAllBytes(file, new byte[] { 0x25, 0x50, 0x44, 0x46, 9, 9, 9, 9 });
+        File.SetLastWriteTimeUtc(file, _now.AddSeconds(1));
+        Run(localId, "## Cosa è stato fatto\nPreventivo corretto e salvato.");
+        Assert(_boss.State.Tasks.First(t => t.TaskId == task.TaskId).Attachments.Count == 2,
+            "un file cambiato viene allegato di nuovo");
+    }
+
+    private static void ChatWithTheBoss()
+    {
+        Scenario("Chat del boss: il messaggio entra nel task aperto e l'agent risponde");
+        NewWorld();
+        var teamtodo = Path.Combine(SandboxPath.Resolve("/.phonemission"), "teamtodo.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(teamtodo)!);
+        File.WriteAllText(teamtodo, "{\"userId\":\"1\",\"displayName\":\"Boss\",\"publicKey\":\"PUB-1\",\"entryPoint\":\"server.tc0.io\",\"language\":\"en\"}");
+        PhoneMissionToolPairing.Load();
+
+        var task = NewTask("Ordine cancelleria");
+        PumpUntil(() => _worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        MirrorTick();
+        var localId = LocalFor(task.TaskId)!.Id;
+
+        _boss.SendDirectMessage("9", "Aggiungi anche le cartelline blu.");
+        PumpUntil(() => _worker.UnreadFrom("1") == 1);
+        PhoneMissionToolTeamToDo.HandleChat(_worker);
+        PumpUntil(() => _boss.UnreadFrom("9") == 1);
+        Assert(LocalFor(task.TaskId)!.Body.Contains("Aggiungi anche le cartelline blu."),
+            "il messaggio entra nel corpo del task aperto");
+        Assert(_boss.Conversation("9").Any(m => m.FromUserId == "9" && m.Body.Contains("Ordine cancelleria")),
+            "l'agent risponde indicando il task");
+        Assert(_worker.UnreadFrom("1") == 0, "il messaggio del boss è segnato letto");
+
+        // No open task: the message becomes a new local task and the reply says so.
+        Advance(TimeSpan.FromMinutes(2));
+        Run(localId, "## Cosa è stato fatto\nOrdine fatto.\n\n## Esito\nOrdinato.", completed: true);
+        PumpUntil(() => _boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.PendingApproval);
+        _boss.SendDirectMessage("9", "Prepara il riepilogo mensile.");
+        PumpUntil(() => _worker.UnreadFrom("1") == 1);
+        PhoneMissionToolTeamToDo.HandleChat(_worker);
+        PumpUntil(() => _boss.Conversation("9").Count == 4);
+        Assert(TaskStore.LoadAll().Any(t => t.Title.Contains("riepilogo mensile") && t.Mission == null),
+            "senza task aperti il messaggio crea un nuovo task");
+        Assert(_boss.Conversation("9").Any(m => m.FromUserId == "9" && m.Body.Contains("created the task")),
+            "la risposta dice che il task è stato creato");
+    }
+
+    private static void ProgressEntriesArePruned()
+    {
+        Scenario("Dopo l'approvazione la voce di progresso viene potata");
+        NewWorld();
+        var task = NewTask("Chiudere il mese");
+        PumpUntil(() => _worker.State.Tasks.Any(t => t.TaskId == task.TaskId));
+        MirrorTick();
+        var localId = LocalFor(task.TaskId)!.Id;
+        Advance(TimeSpan.FromMinutes(1));
+        Run(localId, "## Cosa è stato fatto\nChiusura avviata.\n\n## Esito\nChiuso.", completed: true);
+        PumpUntil(() => _boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.PendingApproval);
+        MirrorTick();
+        var progressFile = Path.Combine(SandboxPath.Resolve("/.phonemission"), "ttd-progress.json");
+        Assert(File.ReadAllText(progressFile).Contains(localId), "in attesa di approvazione la voce resta");
+        _boss.ApproveTask(task.TaskId);
+        PumpUntil(() => _worker.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.Approved);
+        MirrorTick();
+        Assert(!File.ReadAllText(progressFile).Contains(localId), "dopo l'approvazione la voce viene tolta");
+    }
+
     // ── world and helpers ──
 
     private static void NewWorld()
@@ -440,6 +598,8 @@ internal static class MultiSessionTests
         Setup.TrySetDocumentsPath(sandbox, out _);
         _now = new DateTime(2026, 12, 27, 9, 0, 0, DateTimeKind.Utc);
         PhoneMissionToolTeamToDo.UtcNow = () => _now;
+        // Each scenario starts with a fresh sandbox whose task ids restart from 0001.
+        typeof(PhoneMissionToolTeamToDo).GetField("_runUpdatedTaskId", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, null);
 
         _net = new Dictionary<string, InMemoryTransport>();
         _boss = new TeamToDoServices.TeamToDoService(new TeamToDoServices.MemoryStateStore(), new Localizer(), () => _now);
@@ -502,6 +662,7 @@ internal static class MultiSessionTests
         if (completed) record.Completed = TaskStore.Iso(_now);
         TaskStore.Save(record, out _);
         TaskStore.NotifyRunUpdated(record);
+        TaskSchedulerService.NotifyRunCompletedForTests(localId);
         MirrorTick();
     }
 

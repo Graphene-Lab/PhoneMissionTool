@@ -50,7 +50,12 @@ cancels, archives, transfers or removes the agent, reopened (with the rejection 
 boss rejects the completion, and its title is kept equal to the Team To Do title; the model cannot
 pause, rename or recur a mirrored task. A send that fails keeps the update queued for the next
 tick, and completion is posted once. A task created during a Team To Do session (same `ttd:`
-mission) is not mirrored.
+mission) is not mirrored. A run that ends without saving the task still posts a short "run ended
+without changes" note. The files of the local task (`files:` in the frontmatter, up to 4 MB each)
+are attached to the Team To Do task the first time they are seen and again only when they change.
+A chat message from the paired boss is added to the open mirrored task (or becomes a new task when
+none is open) and gets a short reply in the user's language. While the router is unreachable the
+mirror rests and keeps the pending updates queued; progress entries of closed tasks are pruned.
 
 ## Background poll
 
