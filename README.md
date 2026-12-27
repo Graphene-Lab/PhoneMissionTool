@@ -18,6 +18,10 @@ each one into a task.
 - **mDNS**: with no URL and no local root, the client searches `_phonemission._tcp.local` on the
   local network (`PhoneMissionDiscovery`, answer cached 5 minutes, a miss 30 seconds);
   `DiscoverPhoneMission(timeoutSeconds)` returns the URL found.
+- **Development mode** (`AIOrchestrator.DevMode`, on in a Debug host run): mDNS discovery returns
+  nothing, so only an explicitly configured address is used; the settings file and the sandbox
+  state follow the mode automatically (`PersistentData\dev\phonemissiontool.json`,
+  `Documents\.agent-dev\.phonemission\`).
 
 Connection setup from the host TUI: the tool implements `IToolSetup` (explicitly). `/toolsetup`
 lists it as `to be configured` or `ok`; the form asks **PhoneMission API URL** (pre-filled with the

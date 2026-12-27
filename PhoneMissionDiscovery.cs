@@ -34,6 +34,10 @@ public static class PhoneMissionDiscovery
     /// <summary>Finds a PhoneMission instance, or null when none answers within the timeout.</summary>
     public static (string host, int port)? Find(int timeoutMs = 3000)
     {
+        // Development mode (AIOrchestrator.DevMode): no LAN discovery, so a test run never reaches
+        // a real PhoneMission by accident — only an explicitly configured address (dev setup or the
+        // tool's settings file in PersistentData\dev) is used.
+        if (AIOrchestrator.DevMode.Enabled) return null;
         lock (Sync)
         {
             if (_cachedAt != DateTime.MinValue)
