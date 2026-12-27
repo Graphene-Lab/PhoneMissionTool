@@ -9,7 +9,7 @@ Checked 2026-12-27 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 - Open — not yet listed in the public store (`Graphene-Lab/AgentBridge-PluginStore`, `v1/plugins.json`): the entry is added with the first published release (waiting for the nuget.org trusted-publishing policy for this repository).
 - OK — AIOrchestrator is referenced at sibling level (`..\AIOrchestrator\AIOrchestrator.csproj`, conditional) with the `Graphene.AIOrchestrator` package fallback; nothing is copied. `TeamToDo.Core` follows the same pattern (`..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj`, conditional, `Graphene.TeamToDo.Core` package fallback).
 - OK — `plugin-release.yml` strips the AIOrchestrator closure from the zip; the plugin folder never carries `AIOrchestrator.dll` or its dependency graph (`EncryptedMessaging` and `TeamToDo.Core` are unique dependencies and travel in the zip).
-- OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`), the Team To Do agent identity in `/.phonemission/agent.json`, its Team To Do state in `/.phonemission/teamtodo-state.json`; mission files belong to PhoneMission and are not written by the tool.
+- OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`), the Team To Do agent identity in `/.phonemission/agent.json`, its Team To Do state in `/.phonemission/teamtodo-state.json`, the progress mirror state in `/.phonemission/ttd-progress.json`; mission files belong to PhoneMission and are not written by the tool.
 - OK — no process working-directory use: the local root comes from `PHONEMISSION_ROOT` / `Setup.PhoneMissionRoot`, the remote URL from `Setup.PhoneMissionUrl`, otherwise mDNS discovery.
 
 ## Agent-facing descriptions
@@ -34,7 +34,7 @@ Checked 2026-12-27 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 ## Surface and file safety
 
 - OK — only the eight agent operations are public; the background registration, poll interval, provider and test seams are internal.
-- OK — the Team To Do pairing is exposed through `IToolQrSetup` (implemented explicitly, so its members stay out of the agent-facing surface); the pairing listener is internal and writes only the sandbox state files `/.phonemission/teamtodo.json` and `/.phonemission/agent.json`; the pairing code carries host, port and a one-time token, never a key. The Team To Do client (accepting assigned tasks, creating AIOrchestrator tasks, completing them back) is internal background work, not a public method.
+- OK — the Team To Do pairing is exposed through `IToolQrSetup` (implemented explicitly, so its members stay out of the agent-facing surface); the pairing listener is internal and writes only the sandbox state files `/.phonemission/teamtodo.json` and `/.phonemission/agent.json`; the pairing code carries host, port and a one-time token, never a key. The Team To Do client (accepting assigned tasks, creating AIOrchestrator tasks, completing them back) and the progress mirror (comments at the end of each run, completion note, failure reason, boss comments copied into the local task) are internal background work, not public methods.
 - OK — the only path the tool resolves is its own state file, through `SandboxPath.Resolve("/.phonemission")`.
 - OK — no public method exposes credentials, configuration or host paths (status, create and completed results carry no host path; the API token is never a parameter).
 

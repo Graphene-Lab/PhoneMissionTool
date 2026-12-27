@@ -27,6 +27,7 @@ internal static class PhoneMissionToolPairing
     public static string? PairedName { get; private set; }
     public static string? PairedPublicKey { get; private set; }
     public static string? PairedEntryPoint { get; private set; }
+    public static string? PairedLanguage { get; private set; }
 
     private static string StateFile => Path.Combine(SandboxPath.Resolve("/.phonemission"), "teamtodo.json");
 
@@ -42,6 +43,7 @@ internal static class PhoneMissionToolPairing
             PairedName = r.TryGetProperty("displayName", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
             PairedPublicKey = r.TryGetProperty("publicKey", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null;
             PairedEntryPoint = r.TryGetProperty("entryPoint", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            PairedLanguage = r.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null;
         }
         catch (Exception ex)
         {
@@ -255,6 +257,7 @@ internal static class PhoneMissionToolPairing
             PairedName = r.TryGetProperty("displayName", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString() : null;
             PairedPublicKey = publicKey!.Trim();
             PairedEntryPoint = r.TryGetProperty("entryPoint", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null;
+            PairedLanguage = r.TryGetProperty("language", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null;
 
             var directory = Path.GetDirectoryName(StateFile);
             if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
@@ -265,6 +268,7 @@ internal static class PhoneMissionToolPairing
                 displayName = PairedName,
                 publicKey = PairedPublicKey,
                 entryPoint = PairedEntryPoint,
+                language = PairedLanguage,
                 pairedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
             }, new JsonSerializerOptions { WriteIndented = true }), new UTF8Encoding(false));
             File.Move(tmp, StateFile, overwrite: true);

@@ -483,17 +483,51 @@ internal static class Program
         var record = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == "ttd:" + task.TaskId);
         Assert(record != null && record.Title == "Prepara il preventivo",
             "an AIOrchestrator task is created for the assignment");
-
-        if (record != null)
+        if (record == null)
         {
-            record.Completed = TaskStore.Iso(DateTime.UtcNow);
-            TaskStore.Save(record, out _);
+            Console.WriteLine();
+            return;
         }
 
-        PhoneMissionToolTeamToDo.HandleAssignments(worker);
+        // A finished run updates the local task body: the agent posts a progress comment.
+        record.Body = "## Stato attuale\nPreventivo in lavorazione.\n\n## Cosa è stato fatto\nRaccolti i dati.";
+        record.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(1));
+        TaskStore.Save(record, out _);
+        PhoneMissionToolTeamToDo.HandleProgress(worker);
+        PumpUntil(boss, worker, () => boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Any(c => c.AuthorId == "9"));
+        var comments = boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Where(c => c.AuthorId == "9").ToList();
+        Assert(comments.Count == 1 && comments[0].Body.Contains("Agent update") && comments[0].Body.Contains("Raccolti i dati"),
+            "a finished run posts a progress comment with the task body");
+
+        PhoneMissionToolTeamToDo.HandleProgress(worker);
+        Assert(boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Count(c => c.AuthorId == "9") == 1,
+            "a second pass does not duplicate the comment");
+
+        // The boss writes a comment: it lands in the local task body for the next run, with no echo.
+        boss.AddComment(task.TaskId, "Aggiungi lo sconto del 10%.");
+        PumpUntil(boss, worker, () => worker.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Any(c => c.AuthorId == "1"));
+        PhoneMissionToolTeamToDo.PullBossComments(worker);
+        var local2 = TaskStore.Load(record.Id);
+        Assert(local2 != null && local2.Body.Contains("## Team To Do comments") && local2.Body.Contains("Aggiungi lo sconto del 10%"),
+            "the boss comment is copied into the local task body");
+        PhoneMissionToolTeamToDo.HandleProgress(worker);
+        Assert(boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Count(c => c.AuthorId == "9") == 1,
+            "copying a boss comment does not echo a progress comment");
+
+        // Completion: the local task is closed, the Team To Do one is completed with the summary note.
+        record = TaskStore.Load(record.Id)!;
+        record.Body = "## Cosa è stato fatto\nPreventivo inviato.\n\n## Esito\nPreventivo di 1.200 € inviato a Rossi.";
+        record.Completed = TaskStore.Iso(DateTime.UtcNow);
+        record.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(2));
+        TaskStore.Save(record, out _);
+        PhoneMissionToolTeamToDo.HandleProgress(worker);
         PumpUntil(boss, worker, () => boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.CompletedByAssignees);
-        Assert(boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.CompletedByAssignees,
-            "completing the local task completes the Team To Do one");
+        var closed = boss.State.Tasks.First(t => t.TaskId == task.TaskId);
+        Assert(closed.State == TaskState.CompletedByAssignees, "completing the local task completes the Team To Do one");
+        Assert(closed.Comments.Any(c => c.AuthorId == "9" && c.Body.Contains("Agent completed") && c.Body.Contains("Preventivo di 1.200")),
+            "the completion posts a comment with the outcome");
+        Assert(closed.Assignments.Any(a => a.UserId == "9" && (a.CompletionNote ?? "").Contains("Preventivo di 1.200")),
+            "the completion note is the outcome section");
         Console.WriteLine();
     }
 
