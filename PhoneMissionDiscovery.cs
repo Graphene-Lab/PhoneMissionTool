@@ -25,6 +25,12 @@ public static class PhoneMissionDiscovery
         lock (Sync) { _cached = null; _cachedAt = DateTime.MinValue; }
     }
 
+    /// <summary>The last discovered instance without starting a search (null when none or a miss).</summary>
+    public static (string host, int port)? Cached
+    {
+        get { lock (Sync) return _cached; }
+    }
+
     /// <summary>Finds a PhoneMission instance, or null when none answers within the timeout.</summary>
     public static (string host, int port)? Find(int timeoutMs = 3000)
     {

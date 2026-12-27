@@ -55,6 +55,7 @@ internal static class Program
         CompletedAndPollTests(tool, root);
         ComplexFlowTests(tool, root);
         ApiModeTests(tool, root);
+        SetupTests(tool);
         PhoneMissionSimulationTests(tool, root);
         StopMissionTests(tool);
         MdnsTests(tool);
@@ -219,6 +220,75 @@ internal static class Program
         {
             Setup.PhoneMissionUrl = null;
             Setup.PhoneMissionToken = null;
+        }
+        Console.WriteLine();
+    }
+
+    // ── IToolSetup: questions, validation against the live API, own settings file ──
+    private static void SetupTests(PhoneMissionTool tool)
+    {
+        Console.WriteLine("Tool setup (IToolSetup):");
+        var savedRoot = Setup.PhoneMissionRoot;
+        var savedUrl = Setup.PhoneMissionUrl;
+        var savedToken = Setup.PhoneMissionToken;
+        var settingsDir = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"), "PersistentData");
+        PhoneMissionToolSettings.FilePathOverride = Path.Combine(settingsDir, "phonemissiontool.json");
+        PhoneMissionToolSettings.ResetForTests();
+        IToolSetup setup = tool;
+        try
+        {
+            // No address, no local root, no discovery: the tool reports itself as to be configured.
+            Setup.PhoneMissionRoot = null;
+            Setup.PhoneMissionUrl = null;
+            Setup.PhoneMissionToken = null;
+            PhoneMissionDiscovery.ResetCache();
+            Assert(!setup.IsConfigured, "no address and no root: not configured");
+            Assert(setup.SetupStatus.StartsWith("to be configured"), "status says to be configured");
+            var questions = setup.GetSetupQuestions();
+            Assert(questions.Count == 2 && questions[0].Key == "url" && questions[0].Kind == SetupQuestionKind.Url
+                   && questions[1].Key == "token" && questions[1].Kind == SetupQuestionKind.Secret,
+                "questions: URL then secret token");
+            Assert(!questions[0].Required && !questions[1].Required, "both questions are optional");
+
+            var bad = setup.ApplySetup(new Dictionary<string, string> { ["url"] = "not a url", ["token"] = "x" });
+            Assert(!bad.Ok && bad.Message.Contains("URL not valid"), "invalid URL refused before saving");
+            Assert(!File.Exists(PhoneMissionToolSettings.ConfigFile), "nothing saved on a refused answer");
+
+            // Live API: the wrong token is refused, the right one is saved and used at once.
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            using var api = PhoneMissionApi.Start(new ApiSettings { Enabled = true, Port = port, Token = "tok" });
+            var url = $"http://127.0.0.1:{port}";
+            var wrong = setup.ApplySetup(new Dictionary<string, string> { ["url"] = url, ["token"] = "nope" });
+            Assert(!wrong.Ok && wrong.Message.Contains("401"), "wrong token refused with HTTP 401");
+            Assert(!File.Exists(PhoneMissionToolSettings.ConfigFile), "nothing saved when the check fails");
+
+            var good = setup.ApplySetup(new Dictionary<string, string> { ["url"] = url + "/", ["token"] = "tok" });
+            Assert(good.Ok, "valid address and token accepted");
+            Assert(File.Exists(PhoneMissionToolSettings.ConfigFile), "settings file written in PersistentData");
+            var fileText = File.ReadAllText(PhoneMissionToolSettings.ConfigFile);
+            Assert(fileText.Contains("\"url\": \"http://127.0.0.1:" + port + "\""), "URL saved without the trailing slash");
+            Assert(!fileText.Contains("\"token\": \"tok\""), "token is not stored in clear text");
+            Assert(!OperatingSystem.IsWindows() || fileText.Contains("\"token\": \"enc:"), "token stored protected on Windows");
+            PhoneMissionToolSettings.Reload();
+            Assert(setup.IsConfigured && setup.SetupStatus.StartsWith("ok — " + url), "configured after save, with Setup.PhoneMissionUrl still null");
+            Assert(tool.GetStatus().Contains("unifiedContacts"), "the tool uses the saved address and token");
+
+            // Empty answers: back to automatic (local root or LAN discovery).
+            var cleared = setup.ApplySetup(new Dictionary<string, string> { ["url"] = "", ["token"] = "" });
+            Assert(cleared.Ok && !setup.IsConfigured, "empty answers clear the configuration");
+            Assert(!File.ReadAllText(PhoneMissionToolSettings.ConfigFile).Contains("127.0.0.1"), "file no longer carries the address");
+        }
+        finally
+        {
+            PhoneMissionToolSettings.FilePathOverride = null;
+            PhoneMissionToolSettings.ResetForTests();
+            Setup.PhoneMissionRoot = savedRoot;
+            Setup.PhoneMissionUrl = savedUrl;
+            Setup.PhoneMissionToken = savedToken;
+            try { Directory.Delete(Path.GetDirectoryName(settingsDir)!, recursive: true); } catch { }
         }
         Console.WriteLine();
     }

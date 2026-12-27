@@ -21,7 +21,7 @@ public enum PhoneMissionMode
 /// purpose and transcript, and find PhoneMission on the local network.
 /// </summary>
 [ToolPurpose(ToolPurpose.Telephony)]
-public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
+public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
 {
     // IToolQrSetup — the Team To Do pairing code shown by /toolsetup in the host TUI. Implemented
     // explicitly so the setup members stay out of the agent-facing public surface.
@@ -39,10 +39,65 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
         }
     }
 
+    // IToolSetup — the PhoneMission connection, asked by /toolsetup in the host TUI: URL and token
+    // saved in PersistentData\phonemissiontool.json, validated against GET /status before saving.
+    string IToolSetup.SetupName => "PhoneMissionTool — PhoneMission";
+
+    bool IToolSetup.IsConfigured => PhoneMissionClient.IsConfigured;
+
+    string IToolSetup.SetupStatus => PhoneMissionClient.ConnectionStatus;
+
+    IReadOnlyList<SetupQuestion> IToolSetup.GetSetupQuestions() => new[]
+    {
+        new SetupQuestion
+        {
+            Key = "url",
+            Label = "PhoneMission API URL",
+            Kind = SetupQuestionKind.Url,
+            Required = false,
+            Default = PhoneMissionClient.UrlForSetup(),
+            Help = "http://host:8787 — leave empty for local PhoneMission or LAN discovery",
+        },
+        new SetupQuestion
+        {
+            Key = "token",
+            Label = "PhoneMission API token",
+            Kind = SetupQuestionKind.Secret,
+            Required = false,
+            Default = PhoneMissionClient.TokenForSetup(),
+            Help = "X-PhoneMission-Token — leave empty when the API has no token",
+        },
+    };
+
+    SetupResult IToolSetup.ApplySetup(IReadOnlyDictionary<string, string> answers)
+    {
+        try
+        {
+            var url = answers != null && answers.TryGetValue("url", out var u) ? (u ?? "").Trim() : "";
+            var token = answers != null && answers.TryGetValue("token", out var t) ? (t ?? "").Trim() : "";
+            if (url.Length > 0 && (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")))
+                return SetupResult.Failure($"URL not valid: {url}");
+            if (url.Length > 0)
+            {
+                var error = PhoneMissionClient.TestConnectionAsync(url, token, CancellationToken.None).GetAwaiter().GetResult();
+                if (error != null) return SetupResult.Failure(error);
+            }
+            PhoneMissionToolSettings.Save(url, token);
+            PhoneMissionToolSettings.Reload();
+            Log.LogStep($"PhoneMissionTool setup: saved url='{(url.Length > 0 ? url : "(auto)")}', token={(token.Length > 0 ? "set" : "empty")}");
+            return SetupResult.Success(PhoneMissionClient.ConnectionStatus);
+        }
+        catch (Exception ex)
+        {
+            return SetupResult.Failure(ex.Message);
+        }
+    }
+
     // Connection: local when PhoneMission runs on this machine (PHONEMISSION_ROOT /
-    // Setup.PhoneMissionRoot), remote when Setup.PhoneMissionUrl is set (PhoneMission's LAN API,
-    // optional Setup.PhoneMissionToken), otherwise discovered with mDNS. The background poll is a
-    // BackgroundLoops source: it runs only during a quiet period, one sequential LLM call per mission.
+    // Setup.PhoneMissionRoot), remote when the tool's settings file or Setup.PhoneMissionUrl sets
+    // an address (PhoneMission's LAN API, token from the file or Setup.PhoneMissionToken),
+    // otherwise discovered with mDNS. The background poll is a BackgroundLoops source: it runs
+    // only during a quiet period, one sequential LLM call per mission.
 
     /// <summary>Background poll interval in seconds (default 60).</summary>
     internal static int PollSeconds { get; set; } = 60;
@@ -554,20 +609,79 @@ public sealed class CompletedEntry
     public string? Note { get; set; }
 }
 
-/// <summary>The PhoneMission connection: HTTP when <see cref="Setup.PhoneMissionUrl"/> is set,
-/// the local root otherwise.</summary>
+/// <summary>The PhoneMission connection: HTTP when the tool's settings file or
+/// <see cref="Setup.PhoneMissionUrl"/> sets an address, the local root otherwise.</summary>
 internal static class PhoneMissionClient
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
     private static readonly JsonSerializerOptions JsonOpts = PhoneMissionTool.ClientJson;
 
-    private static bool IsRemote => !string.IsNullOrWhiteSpace(Setup.PhoneMissionUrl) || DiscoveredUrl() != null;
-    private static string BaseUrl => !string.IsNullOrWhiteSpace(Setup.PhoneMissionUrl)
-        ? Setup.PhoneMissionUrl!.TrimEnd('/')
+    /// <summary>Address from the tool's settings file first, then the legacy global Setup.</summary>
+    private static string? ConfiguredUrl => !string.IsNullOrWhiteSpace(PhoneMissionToolSettings.Url)
+        ? PhoneMissionToolSettings.Url
+        : Setup.PhoneMissionUrl;
+
+    private static string? ConfiguredToken => !string.IsNullOrWhiteSpace(PhoneMissionToolSettings.Token)
+        ? PhoneMissionToolSettings.Token
+        : Setup.PhoneMissionToken;
+
+    private static bool IsRemote => !string.IsNullOrWhiteSpace(ConfiguredUrl) || DiscoveredUrl() != null;
+    private static string BaseUrl => !string.IsNullOrWhiteSpace(ConfiguredUrl)
+        ? ConfiguredUrl!.TrimEnd('/')
         : (DiscoveredUrl() ?? "").TrimEnd('/');
     private static string? Root => !string.IsNullOrWhiteSpace(Setup.PhoneMissionRoot)
         ? Setup.PhoneMissionRoot
         : Environment.GetEnvironmentVariable("PHONEMISSION_ROOT");
+
+    /// <summary>True when an address or a local root is known (or mDNS already found one): no network call.</summary>
+    public static bool IsConfigured =>
+        !string.IsNullOrWhiteSpace(ConfiguredUrl) || Root != null || PhoneMissionDiscovery.Cached != null;
+
+    /// <summary>One-line connection state for /toolsetup.</summary>
+    public static string ConnectionStatus
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(ConfiguredUrl))
+                return $"ok — {ConfiguredUrl} (remote)";
+            if (Root != null)
+                return $"ok — local root {Root}";
+            if (PhoneMissionDiscovery.Cached is { } found)
+                return $"ok — discovered http://{found.host}:{found.port}";
+            return "to be configured — no PhoneMission address (remote API URL and token)";
+        }
+    }
+
+    /// <summary>Pre-filled URL for the setup form: the saved address, else the discovered one.</summary>
+    public static string UrlForSetup()
+    {
+        if (!string.IsNullOrWhiteSpace(ConfiguredUrl)) return ConfiguredUrl!;
+        var found = PhoneMissionDiscovery.Cached ?? PhoneMissionDiscovery.Find(1500);
+        return found == null ? "" : $"http://{found.Value.host}:{found.Value.port}";
+    }
+
+    /// <summary>Pre-filled token for the setup form.</summary>
+    public static string TokenForSetup() => ConfiguredToken ?? "";
+
+    /// <summary>Checks that the API answers at <paramref name="url"/> with <paramref name="token"/>: null when ok, else the reason.</summary>
+    public static async Task<string?> TestConnectionAsync(string url, string? token, CancellationToken ct)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url.TrimEnd('/') + "/status");
+            if (!string.IsNullOrWhiteSpace(token))
+                request.Headers.TryAddWithoutValidation("X-PhoneMission-Token", token);
+            using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode) return null;
+            return response.StatusCode == System.Net.HttpStatusCode.Unauthorized
+                ? $"PhoneMission refused the token (HTTP 401) at {url}"
+                : $"PhoneMission answered HTTP {(int)response.StatusCode} at {url}";
+        }
+        catch (Exception ex)
+        {
+            return $"cannot reach PhoneMission at {url} ({ex.Message})";
+        }
+    }
 
     /// <summary>mDNS fallback: when there is no local root and no configured URL, find the API on
     /// the local network (cached inside <see cref="PhoneMissionDiscovery"/>).</summary>
@@ -826,8 +940,9 @@ internal static class PhoneMissionClient
 
     private static void AddToken(HttpRequestMessage request)
     {
-        if (!string.IsNullOrWhiteSpace(Setup.PhoneMissionToken))
-            request.Headers.TryAddWithoutValidation("X-PhoneMission-Token", Setup.PhoneMissionToken);
+        var token = ConfiguredToken;
+        if (!string.IsNullOrWhiteSpace(token))
+            request.Headers.TryAddWithoutValidation("X-PhoneMission-Token", token);
     }
 
     private static (string? name, string purpose, string mode, bool automaticContext, string? agentName) ReadPlan(string dir)

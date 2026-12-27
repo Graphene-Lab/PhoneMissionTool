@@ -9,17 +9,29 @@ each one into a task.
 - **Local** (PhoneMission on this machine): `PHONEMISSION_ROOT` environment variable (exported by
   PhoneMission) or `Setup.PhoneMissionRoot`. Missions are `missions/<name>/`, finished missions are
   `missions_completed.json` in the root.
-- **Remote** (PhoneMission on another machine): `Setup.PhoneMissionUrl` (`http://host:8787`) and
-  `Setup.PhoneMissionToken`, matching `PhoneMission:Api` in PhoneMission's `appsettings.json`.
+- **Remote** (PhoneMission on another machine): the tool's own settings file
+  `PersistentData\phonemissiontool.json` in the host folder (never touched by an update):
+  `{ "url": "http://host:8787", "token": "enc:…" }`, the token protected with `Setup.ProtectSecret`
+  (DPAPI on Windows) and matching `PhoneMission:Api` in PhoneMission's `appsettings.json`. The
+  legacy `Setup.PhoneMissionUrl` / `Setup.PhoneMissionToken` (global `%LocalAppData%\<host>\setup.json`)
+  still work as a fallback; a value in the tool's file wins.
 - **mDNS**: with no URL and no local root, the client searches `_phonemission._tcp.local` on the
   local network (`PhoneMissionDiscovery`, answer cached 5 minutes, a miss 30 seconds);
   `DiscoverPhoneMission(timeoutSeconds)` returns the URL found.
 
+Connection setup from the host TUI: the tool implements `IToolSetup` (explicitly). `/toolsetup`
+lists it as `to be configured` or `ok`; the form asks **PhoneMission API URL** (pre-filled with the
+saved or discovered address, empty = local or LAN discovery) and **PhoneMission API token** (masked,
+empty = no token). `ApplySetup` checks the URL format and calls `GET /status` with the token before
+saving, returns the reason when the check fails (for example HTTP 401), and reloads the cached
+settings and the discovery answer without a restart. The host warns at startup when the tool is
+active and not configured.
+
 Methods: `ListMissions`, `GetMission`, `CreateMission`, `StartMission`, `StopMission`, `GetStatus`,
 `GetCompletedMissions`, `DiscoverPhoneMission`.
 
-Team To Do pairing: the tool implements `IToolQrSetup`; `/toolsetup` in the host TUI shows a
-minimal pairing code (`ttd-pair://host:port/token`) as a QR code. The Team To Do app scans
+Team To Do pairing: the tool implements `IToolQrSetup`; `/toolsetup` in the host TUI (action
+"Show QR code") shows a minimal pairing code (`ttd-pair://host:port/token`) as a QR code. The Team To Do app scans
 it and posts its identity (userId, display name, public key, router entry point) to the local
 pairing listener; the pairing is stored in `/.phonemission/teamtodo.json`.
 
