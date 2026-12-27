@@ -49,6 +49,7 @@ internal static class Simulations
     public static int Run()
     {
         Console.OutputEncoding = Encoding.UTF8;
+        Log.IsEnabled = true;
         Console.WriteLine("PhoneMissionTool — live simulations (Team To Do + PhoneMission)\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Simulations", Guid.NewGuid().ToString("N"));
         _sandbox = Path.Combine(temp, "sandbox");
@@ -207,11 +208,16 @@ internal static class Simulations
         _boss.AddComment(t5.TaskId, "Ricordati dello sconto rivenditori.");
         Assert(Wait(() => LocalFor(t5.TaskId)?.Body.Contains("Ricordati dello sconto rivenditori.") == true, 20000), "boss comment copied");
         var l5b = LocalFor(t5.TaskId)!;
-        l5b.Body += "\n\n## Cosa è stato fatto\nApplicato lo sconto rivenditori.";
+        // The session-close update writes the body with its own sections, dropping the comments section.
+        l5b.Body = "## Stato attuale\nListino in revisione.\n\n## Cosa è stato fatto\nApplicato lo sconto rivenditori.";
         l5b.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(5));
         TaskStore.Save(l5b, out _);
-        Assert(Wait(() => Comments(t5.TaskId, _agentUserId).Any(c => c.Body.Contains("Ricordati dello sconto rivenditori.") && c.Body.Contains("Applicato lo sconto")), 90000),
-            "the next progress comment carries the boss comment and the new work");
+        TaskStore.NotifyRunUpdated(l5b);
+        Assert(Wait(() => Comments(t5.TaskId, _agentUserId).Any(c => c.Body.Contains("Applicato lo sconto") && !c.Body.Contains("Ricordati dello sconto")), 90000),
+            "the next progress comment carries the new work without echoing the boss comment");
+        Assert(Wait(() => LocalFor(t5.TaskId)?.Body.Contains("Ricordati dello sconto rivenditori.") == true &&
+                          LocalFor(t5.TaskId)!.Body.Contains("## Team To Do comments"), 15000),
+            "the boss comment is put back in the local body after the rewrite");
 
         // S13 — re-pairing is idempotent: same identity, no duplicate contact or membership.
         Scenario("Ri-abbinamento: stessa identità, nessun contatto o membro duplicato");
@@ -227,6 +233,7 @@ internal static class Simulations
         l1.Body = "## Stato attuale\nCampioni ordinati.";
         l1.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(10));
         TaskStore.Save(l1, out _);
+        TaskStore.NotifyRunUpdated(l1);
         Assert(Wait(() => Comments(t1.TaskId, _agentUserId).Any(c => c.Body.Contains("Agent update") && c.Body.Contains("Campioni ordinati")), 30000),
             "the progress comment is in English after pairing in English");
 
@@ -249,8 +256,9 @@ internal static class Simulations
             """{"legitimate":true,"actionRequired":true,"title":"Preparare il riepilogo per il boss","summary":"Il boss chiede un riepilogo.","nameOrKeys":[],"contacts":[]}""");
         Assert(PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult() == 1, "the boss mission is processed");
         Assert(PhoneMissionToolTeamToDo.DisplayName == "Ambrogio", "the agent takes the name of the boss mission");
-        Assert(Wait(() => _boss.Contacts().Any(c => c.UserId == _agentUserId && c.DisplayName == "Ambrogio"), 30000),
-            "the Team To Do contact is renamed Ambrogio");
+        var renamed = Wait(() => _boss.Contacts().Any(c => c.UserId == _agentUserId && c.DisplayName == "Ambrogio"), 30000);
+        if (!renamed) Console.WriteLine($"  agent status: {PhoneMissionToolTeamToDo.DebugStatus}");
+        Assert(renamed, "the Team To Do contact is renamed Ambrogio");
         Assert(Wait(() => _boss.Members(main.TeamId).Any(m => m.UserId == _agentUserId && m.DisplayName == "Ambrogio"), 30000),
             "the team membership carries the new name");
 
@@ -296,7 +304,9 @@ internal static class Simulations
         // S22 — the agent still accepts a task assigned after the rename.
         Scenario("Task assegnato dopo la rinomina: accettato e specchiato come Ambrogio");
         var t6 = NewTask(late, "Chiudere il mese", _agentUserId);
-        Assert(Wait(() => LocalFor(t6.TaskId) != null, 40000), "the task assigned after the rename is mirrored");
+        var mirrored6 = Wait(() => LocalFor(t6.TaskId) != null, 40000);
+        if (!mirrored6) Console.WriteLine($"  agent status: {PhoneMissionToolTeamToDo.DebugStatus}");
+        Assert(mirrored6, "the task assigned after the rename is mirrored");
         SimulateRun(LocalFor(t6.TaskId)!, "## Stato attuale\nChiusura del mese avviata.");
         Assert(Wait(() => Comments(t6.TaskId, _agentUserId).Any(c => c.Body.Contains("Agent update") && c.Body.Contains("Chiusura del mese avviata")), 30000),
             "the renamed agent posts its progress comment");
@@ -387,6 +397,7 @@ internal static class Simulations
         record.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(1));
         if (completed) record.Completed = TaskStore.Iso(DateTime.UtcNow);
         TaskStore.Save(record, out _);
+        TaskStore.NotifyRunUpdated(record);
     }
 
     private static void WriteMission(string name, string role, string? agentName = null)

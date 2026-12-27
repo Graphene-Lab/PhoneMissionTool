@@ -38,11 +38,19 @@ agent and creates one AIOrchestrator task per assignment (`mission` = `ttd:<task
 Team To Do title and description in the body.
 
 The task mirrors back into Team To Do (`/.phonemission/ttd-progress.json` remembers what was
-posted): at the end of every scheduled run it posts a comment with the task body (at most one
-every 60 s), on completion it posts the outcome and completes the Team To Do task with the
-`## Esito` section as note, and a failed run posts its reason. The comments are written in the
-language the app sent at pairing. Comments the boss writes on the task are copied into the local
-task body under the English header `## Team To Do comments`, so the next run reads them.
+posted): at the end of every scheduled run it posts a comment with the task body as plain text
+(headings without markdown markers, no copy of the boss comments, at most one every 60 s and none
+when the content did not change), on completion it posts the outcome and completes the Team To Do
+task with the `## Esito` section as note, and a failed run posts its reason. The comments are
+written in the language the app sent at pairing and carry only the localised header. Comments the
+boss writes on the task are copied into the local task body under the English header
+`## Team To Do comments`, so the next run reads them; the section is restored after a session-close
+rewrite of the body. Team To Do owns the lifecycle: the local task is closed when the boss
+cancels, archives, transfers or removes the agent, reopened (with the rejection reason) when the
+boss rejects the completion, and its title is kept equal to the Team To Do title; the model cannot
+pause, rename or recur a mirrored task. A send that fails keeps the update queued for the next
+tick, and completion is posted once. A task created during a Team To Do session (same `ttd:`
+mission) is not mirrored.
 
 ## Background poll
 

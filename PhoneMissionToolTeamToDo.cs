@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AIOrchestrator.Tasks;
@@ -25,6 +26,10 @@ internal static class PhoneMissionToolTeamToDo
     public const string DefaultEntryPoint = "server.tc0.it";
 
     private const string MissionPrefix = "ttd:";
+    private const string CommentsHeader = "## Team To Do comments";
+
+    /// <summary>Clock used by the mirror (injectable so compressed-time tests can advance days at once).</summary>
+    internal static Func<DateTime> UtcNow = () => DateTime.UtcNow;
 
     private static readonly object Sync = new();
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -69,8 +74,12 @@ internal static class PhoneMissionToolTeamToDo
         public string? TeamTaskId { get; set; }
         public string? LastUpdated { get; set; }
         public bool Completed { get; set; }
+        public bool CompletionCommented { get; set; }
         public DateTime LastPostUtc { get; set; }
         public DateTime LastCommentUtc { get; set; }
+        public List<string>? SeenComments { get; set; }
+        public string? CommentBlock { get; set; }
+        public string? LastPostedHash { get; set; }
     }
 
     /// <summary>Connection and state summary for the simulations and diagnostics.</summary>
@@ -156,7 +165,22 @@ internal static class PhoneMissionToolTeamToDo
             LoadLocked();
             if (!string.IsNullOrWhiteSpace(_userId) && !string.IsNullOrWhiteSpace(_publicKey) &&
                 !string.IsNullOrWhiteSpace(_passphrase))
+            {
+                // A new pairing may name another router: the old connection is dropped so the next
+                // tick connects to the new one.
+                var wanted = string.IsNullOrWhiteSpace(entryPoint) ? null : entryPoint!.Trim();
+                if (wanted != null && !string.Equals(wanted, _entryPoint, StringComparison.OrdinalIgnoreCase))
+                {
+                    _entryPoint = wanted;
+                    SaveLocked();
+                    try { _identity?.Dispose(); } catch { }
+                    _identity = null;
+                    _service = null;
+                    _syncRequested = false;
+                }
+
                 return (_userId, _displayName, _publicKey);
+            }
             try
             {
                 var ep = string.IsNullOrWhiteSpace(entryPoint) ? DefaultEntryPoint : entryPoint!.Trim();
@@ -219,16 +243,19 @@ internal static class PhoneMissionToolTeamToDo
         }
     }
 
+    /// <summary>Runs one tick synchronously (used by the compressed-time tests).</summary>
+    internal static void RunTick() => TickSafe();
+
     /// <summary>Subscribes the progress mirror to the task store and to the scheduler's failures.</summary>
     private static void HookOnce()
     {
         if (_hooks) return;
         _hooks = true;
-        TaskStore.Saved += OnTaskSaved;
+        TaskStore.RunUpdated += OnRunUpdated;
         TaskSchedulerService.RunFailed += OnRunFailed;
     }
 
-    private static void OnTaskSaved(TaskRecord task)
+    private static void OnRunUpdated(TaskRecord task)
     {
         if (task?.Mission != null && task.Mission.StartsWith(MissionPrefix, StringComparison.Ordinal))
             PendingProgress.Enqueue(task.Id);
@@ -252,9 +279,9 @@ internal static class PhoneMissionToolTeamToDo
             var identity = _identity;
             if (service == null || identity == null) return;
 
-            if (!identity.IsConnected && DateTime.UtcNow - _lastReconnectUtc > TimeSpan.FromSeconds(15))
+            if (!identity.IsConnected && UtcNow() - _lastReconnectUtc > TimeSpan.FromSeconds(15))
             {
-                _lastReconnectUtc = DateTime.UtcNow;
+                _lastReconnectUtc = UtcNow();
                 IdentityService.ReEstablishConnection();
             }
 
@@ -271,9 +298,9 @@ internal static class PhoneMissionToolTeamToDo
                 // Nothing known yet (the boss added the agent before this side was connected):
                 // ask the paired app directly for a snapshot of its teams.
                 if (service.State.Teams.Count == 0 &&
-                    DateTime.UtcNow - _lastDirectSyncUtc > TimeSpan.FromSeconds(15))
+                    UtcNow() - _lastDirectSyncUtc > TimeSpan.FromSeconds(15))
                 {
-                    _lastDirectSyncUtc = DateTime.UtcNow;
+                    _lastDirectSyncUtc = UtcNow();
                     RequestSnapshotFromBoss(service);
                 }
             }
@@ -285,6 +312,7 @@ internal static class PhoneMissionToolTeamToDo
             HandleAssignments(service);
             PullBossComments(service);
             HandleProgress(service);
+            NormalizeMappedTasks(service);
         }
         catch (Exception ex)
         {
@@ -313,7 +341,7 @@ internal static class PhoneMissionToolTeamToDo
                 var store = new JsonStateStore(StateFile);
                 var previousName = store.Load()?.Me?.DisplayName;
                 _identity = IdentityService.Create(entry, _passphrase, _displayName);
-                _service = new TeamToDoService(store);
+                _service = new TeamToDoService(store, null, () => UtcNow());
                 _service.Connect(_identity.CreateTransport(), _displayName);
                 if (!string.IsNullOrWhiteSpace(previousName) &&
                     !string.Equals(previousName, _displayName, StringComparison.Ordinal))
@@ -353,6 +381,10 @@ internal static class PhoneMissionToolTeamToDo
         }
     }
 
+    /// <summary>True for a Team To Do task the agent can still work on or comment about.</summary>
+    private static bool IsOpenForAgent(TaskItem task) =>
+        task.State is TaskState.Accepted or TaskState.InProgress or TaskState.Overdue or TaskState.Reopened;
+
     internal static void HandleAssignments(TeamToDoService service)
     {
         var me = service.MeId;
@@ -362,6 +394,39 @@ internal static class PhoneMissionToolTeamToDo
         {
             var assignment = task.Assignments.FirstOrDefault(a => a.UserId == me);
             if (assignment == null) continue;
+
+            var membership = service.State.Memberships.FirstOrDefault(m => m.TeamId == task.TeamId && m.UserId == me);
+            var memberActive = membership != null && membership.Status == MembershipStatus.Active;
+            var closedByBoss = task.State is TaskState.Cancelled or TaskState.Archived;
+
+            // The task is gone for the agent (cancelled, archived, withdrawn or removed from the
+            // team): the local task is closed too, without mirroring a completion the boss did not get.
+            if (closedByBoss || !memberActive || assignment.State == AssignmentState.Rejected)
+            {
+                var reason = closedByBoss
+                    ? $"the Team To Do task is {task.State}"
+                    : assignment.State == AssignmentState.Rejected ? "the assignment was withdrawn" : "the agent is no longer a member of the team";
+                CloseLocalTask(task.TaskId, reason);
+                continue;
+            }
+
+            if (assignment.State == AssignmentState.Reopened)
+            {
+                try
+                {
+                    if (task.State == TaskState.Rejected)
+                        service.ReopenTask(task.TaskId);
+                    service.StartTask(task.TaskId);
+                }
+                catch (Exception ex)
+                {
+                    Log.LogStep($"PhoneMissionTool Team To Do: cannot resume task {task.TaskId} ({ex.Message})");
+                    continue;
+                }
+
+                var rejection = task.History.FirstOrDefault(h => h.Action == "CompletionRejected")?.Note;
+                ReopenLocalTask(task.TaskId, rejection);
+            }
 
             if (assignment.State == AssignmentState.PendingAcceptance)
             {
@@ -383,27 +448,23 @@ internal static class PhoneMissionToolTeamToDo
             // Simple teams assign directly (Accepted), workflow teams need the acceptance above.
             if (assignment.State is not (AssignmentState.Accepted or AssignmentState.InProgress)) continue;
 
-            var mission = MissionPrefix + task.TaskId;
-            var record = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == mission);
-            if (record == null)
+            if (LocalForTeamTask(task.TaskId) != null) continue;
+            var body = $"## Team To Do task\n{task.Title}\n\n{(task.Description ?? "").Trim()}\n";
+            var created = TaskStore.Create(task.Title, body, null, null, null, MissionPrefix + task.TaskId,
+                ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
+            if (created == null)
             {
-                var body = $"## Team To Do task\n{task.Title}\n\n{(task.Description ?? "").Trim()}\n";
-                var created = TaskStore.Create(task.Title, body, null, null, null, mission,
-                    ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
-                if (created == null)
+                Log.LogStep($"PhoneMissionTool Team To Do: task not created ({error})");
+            }
+            else
+            {
+                Log.LogStep($"PhoneMissionTool Team To Do: created AIOrchestrator task {created.Id} for {task.TaskId}");
+                // The creation is not a progress update: adopt it without posting a comment.
+                lock (ProgressSync)
                 {
-                    Log.LogStep($"PhoneMissionTool Team To Do: task not created ({error})");
-                }
-                else
-                {
-                    Log.LogStep($"PhoneMissionTool Team To Do: created AIOrchestrator task {created.Id} for {task.TaskId}");
-                    // The creation is not a progress update: adopt it without posting a comment.
-                    lock (ProgressSync)
-                    {
-                        var map = LoadProgress();
-                        map[created.Id] = new ProgressEntry { TeamTaskId = task.TaskId, LastUpdated = created.Updated, Completed = false };
-                        SaveProgress(map);
-                    }
+                    var map = LoadProgress();
+                    map[created.Id] = new ProgressEntry { TeamTaskId = task.TaskId, LastUpdated = created.Updated, Completed = false };
+                    SaveProgress(map);
                 }
             }
         }
@@ -452,17 +513,125 @@ internal static class PhoneMissionToolTeamToDo
         }
     }
 
+    /// <summary>The local task mirrored onto the given Team To Do task, or null. A stale entry
+    /// (local file deleted) is dropped so the assignment is mirrored again.</summary>
+    private static TaskRecord? LocalForTeamTask(string teamTaskId)
+    {
+        string? localId;
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            var pair = map.FirstOrDefault(x => string.Equals(x.Value?.TeamTaskId, teamTaskId, StringComparison.Ordinal));
+            localId = pair.Key;
+            if (localId == null) return null;
+            var record = TaskStore.Load(localId);
+            if (record == null)
+            {
+                map.Remove(localId);
+                SaveProgress(map);
+            }
+
+            return record;
+        }
+    }
+
+    /// <summary>The Team To Do task a local task is mirrored onto, or null when the local task was
+    /// not born from an assignment (e.g. a follow-up task created during a Team To Do session).</summary>
+    private static string? MappedTeamTaskId(string localId)
+    {
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            return map.TryGetValue(localId, out var entry) && entry != null ? entry.TeamTaskId : null;
+        }
+    }
+
+    /// <summary>Closes a local task because its Team To Do task is no longer the agent's to work on.
+    /// The progress entry is marked completed so no completion comment or note is mirrored.</summary>
+    private static void CloseLocalTask(string teamTaskId, string reason)
+    {
+        var record = LocalForTeamTask(teamTaskId);
+        if (record == null || !string.IsNullOrWhiteSpace(record.Completed)) return;
+        var now = UtcNow();
+        record.Completed = TaskStore.Iso(now);
+        record.SuspendedUntil = null;
+        record.Body = (record.Body.TrimEnd() + "\n\n## Team To Do closure\n\nClosed locally: " + reason + ".\n").Trim();
+        record.Updated = TaskStore.Iso(now);
+        if (!TaskStore.Save(record, out var error))
+        {
+            Log.LogStep($"PhoneMissionTool Team To Do: cannot close {record.Id} ({error})");
+            return;
+        }
+
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            if (!map.TryGetValue(record.Id, out var entry) || entry == null)
+            {
+                entry = new ProgressEntry { TeamTaskId = teamTaskId };
+                map[record.Id] = entry;
+            }
+
+            entry.TeamTaskId = teamTaskId;
+            entry.Completed = true;
+            entry.CompletionCommented = true;
+            entry.LastUpdated = record.Updated;
+            SaveProgress(map);
+        }
+
+        Log.LogStep($"PhoneMissionTool Team To Do: local task {record.Id} closed ({reason})");
+    }
+
+    /// <summary>Reopens the local task after the boss rejected its completion: the next scheduler
+    /// pass picks it up again, with the rejection reason appended to the body.</summary>
+    private static void ReopenLocalTask(string teamTaskId, string? reason)
+    {
+        var record = LocalForTeamTask(teamTaskId);
+        if (record == null || string.IsNullOrWhiteSpace(record.Completed)) return;
+        var now = UtcNow();
+        var note = string.IsNullOrWhiteSpace(reason) ? "" : "\n\nReason: " + reason.Trim();
+        record.Completed = null;
+        record.SuspendedUntil = null;
+        record.Body = (record.Body.TrimEnd() + "\n\n## Team To Do rework requested\n\nThe boss rejected the completion; the task is open again." + note).Trim();
+        record.Updated = TaskStore.Iso(now);
+        if (!TaskStore.Save(record, out var error))
+        {
+            Log.LogStep($"PhoneMissionTool Team To Do: cannot reopen {record.Id} ({error})");
+            return;
+        }
+
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            if (map.TryGetValue(record.Id, out var entry) && entry != null)
+            {
+                entry.Completed = false;
+                entry.CompletionCommented = false;
+                entry.LastPostedHash = null;
+                entry.LastUpdated = record.Updated;
+                SaveProgress(map);
+            }
+        }
+
+        Log.LogStep($"PhoneMissionTool Team To Do: local task {record.Id} reopened after a completion rejection");
+    }
+
     /// <summary>Posts the queued updates: a comment per finished run, a completion comment and note,
-    /// and the reason of a failed run. Rate-limited to one progress comment per task every 60 s.</summary>
+    /// and the reason of a failed run. Rate-limited to one progress comment per task every 60 s.
+    /// A failed send keeps the update queued for the next tick.</summary>
     internal static void HandleProgress(TeamToDoService service)
     {
         while (PendingFailures.TryDequeue(out var failure))
         {
             var record = TaskStore.Load(failure.TaskId);
-            if (record?.Mission == null || !record.Mission.StartsWith(MissionPrefix, StringComparison.Ordinal)) continue;
-            var teamTaskId = record.Mission[MissionPrefix.Length..];
-            if (service.Task(teamTaskId) == null) continue;
-            TryComment(service, teamTaskId, Localizer.Get(AgentLanguage(), L.AgentFailedHeader, record.Id) + "\n\n" + failure.Message);
+            if (record == null) continue;
+            var teamTaskId = MappedTeamTaskId(record.Id);
+            if (teamTaskId == null) continue;
+            var teamTask = service.Task(teamTaskId);
+            if (teamTask == null || !IsOpenForAgent(teamTask)) continue;
+            var header = Localizer.Get(AgentLanguage(), L.AgentFailedHeader);
+            if (!TryComment(service, teamTaskId, header + "\n\n" + failure.Message))
+                PendingFailures.Enqueue(failure);
         }
 
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -474,26 +643,20 @@ internal static class PhoneMissionToolTeamToDo
     private static void UpdateTaskProgress(TeamToDoService service, string localId)
     {
         var record = TaskStore.Load(localId);
-        if (record?.Mission == null || !record.Mission.StartsWith(MissionPrefix, StringComparison.Ordinal)) return;
-        var teamTaskId = record.Mission[MissionPrefix.Length..];
-        if (service.Task(teamTaskId) == null) return;
+        if (record == null) return;
+        var teamTaskId = MappedTeamTaskId(localId);
+        if (teamTaskId == null) return;
+        var teamTask = service.Task(teamTaskId);
+        if (teamTask == null) return;
 
         var completedNow = record.Completed != null;
+        var hash = completedNow ? null : Hash(ReadableBody(record.Body));
         var postCompletion = false;
         var postProgress = false;
         lock (ProgressSync)
         {
             var map = LoadProgress();
-            if (!map.TryGetValue(localId, out var entry) || entry == null)
-            {
-                map[localId] = new ProgressEntry { TeamTaskId = teamTaskId, LastUpdated = record.Updated, Completed = completedNow };
-                SaveProgress(map);
-                return;
-            }
-
-            if (entry.Completed == completedNow &&
-                string.Equals(entry.LastUpdated, record.Updated, StringComparison.Ordinal))
-                return;
+            if (!map.TryGetValue(localId, out var entry) || entry == null) return;
 
             if (completedNow)
             {
@@ -502,7 +665,9 @@ internal static class PhoneMissionToolTeamToDo
             }
             else
             {
-                if (DateTime.UtcNow - entry.LastPostUtc < ProgressInterval)
+                // The content already published (or already seen) is not published again.
+                if (string.Equals(entry.LastPostedHash, hash, StringComparison.Ordinal)) return;
+                if (UtcNow() - entry.LastPostUtc < ProgressInterval)
                 {
                     // Retried on a later tick: dropping the id would lose the update for good.
                     PendingProgress.Enqueue(localId);
@@ -513,14 +678,84 @@ internal static class PhoneMissionToolTeamToDo
             }
         }
 
+        if (!service.IsConnected)
+        {
+            PendingProgress.Enqueue(localId);
+            return;
+        }
+
         if (postCompletion)
         {
-            TryComment(service, teamTaskId, Localizer.Get(AgentLanguage(), L.AgentCompletedHeader, record.Id) + "\n\n" + record.Body.Trim());
-            TryComplete(service, teamTaskId, Summary(record));
+            if (!IsOpenForAgent(teamTask))
+            {
+                // The Team To Do task is no longer open (already closed or waiting for approval):
+                // nothing to mirror, just settle the entry.
+                lock (ProgressSync)
+                {
+                    var map = LoadProgress();
+                    if (map.TryGetValue(localId, out var entry) && entry != null)
+                    {
+                        entry.Completed = true;
+                        entry.LastUpdated = record.Updated;
+                        SaveProgress(map);
+                    }
+                }
+
+                return;
+            }
+
+            bool commented;
+            lock (ProgressSync)
+            {
+                var map = LoadProgress();
+                commented = map.TryGetValue(localId, out var entry) && entry != null && entry.CompletionCommented;
+            }
+
+            if (!commented)
+            {
+                var header = Localizer.Get(AgentLanguage(), L.AgentCompletedHeader);
+                if (!TryComment(service, teamTaskId, header + "\n\n" + ReadableBody(record.Body)))
+                {
+                    PendingProgress.Enqueue(localId);
+                    return;
+                }
+
+                lock (ProgressSync)
+                {
+                    var map = LoadProgress();
+                    if (map.TryGetValue(localId, out var entry) && entry != null)
+                    {
+                        entry.CompletionCommented = true;
+                        SaveProgress(map);
+                    }
+                }
+            }
+
+            if (!TryComplete(service, teamTaskId, Summary(record)))
+            {
+                PendingProgress.Enqueue(localId);
+                return;
+            }
         }
         else if (postProgress)
         {
-            TryComment(service, teamTaskId, Localizer.Get(AgentLanguage(), L.AgentUpdateHeader, record.Id) + "\n\n" + record.Body.Trim());
+            if (!IsOpenForAgent(teamTask)) return;
+            var header = Localizer.Get(AgentLanguage(), L.AgentUpdateHeader);
+            if (!TryComment(service, teamTaskId, header + "\n\n" + ReadableBody(record.Body)))
+            {
+                PendingProgress.Enqueue(localId);
+                return;
+            }
+
+            lock (ProgressSync)
+            {
+                var map = LoadProgress();
+                if (map.TryGetValue(localId, out var entry) && entry != null)
+                {
+                    entry.LastPostedHash = hash;
+                    SaveProgress(map);
+                }
+            }
         }
 
         lock (ProgressSync)
@@ -531,7 +766,41 @@ internal static class PhoneMissionToolTeamToDo
                 entry.TeamTaskId = teamTaskId;
                 entry.LastUpdated = record.Updated;
                 entry.Completed = completedNow;
-                entry.LastPostUtc = DateTime.UtcNow;
+                entry.LastPostUtc = UtcNow();
+                if (!completedNow) entry.CompletionCommented = false;
+                SaveProgress(map);
+            }
+        }
+
+        EnsureCommentsBlock(record, localId);
+    }
+
+    /// <summary>Puts back the boss-comment section if the session-close rewrite of the body dropped it.</summary>
+    private static void EnsureCommentsBlock(TaskRecord record, string localId)
+    {
+        string? block;
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            block = map.TryGetValue(localId, out var entry) && entry != null ? entry.CommentBlock : null;
+        }
+
+        if (string.IsNullOrWhiteSpace(block)) return;
+        if ((record.Body ?? "").Contains(CommentsHeader, StringComparison.Ordinal)) return;
+        record.Body = (record.Body ?? "").TrimEnd() + "\n\n" + CommentsHeader + "\n\n" + block!.Trim();
+        record.Updated = TaskStore.Iso(UtcNow());
+        if (!TaskStore.Save(record, out var error))
+        {
+            Log.LogStep($"PhoneMissionTool Team To Do: cannot restore the comments of {record.Id} ({error})");
+            return;
+        }
+
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            if (map.TryGetValue(localId, out var entry) && entry != null)
+            {
+                entry.LastUpdated = record.Updated;
                 SaveProgress(map);
             }
         }
@@ -554,19 +823,25 @@ internal static class PhoneMissionToolTeamToDo
 
         foreach (var (localId, teamTaskId) in pairs)
         {
+            // A run is writing this task: the comment is pulled on the next tick, after the save.
+            if (string.Equals(TaskSchedulerService.CurrentTaskId, localId, StringComparison.OrdinalIgnoreCase)) continue;
             var teamTask = service.Task(teamTaskId);
             if (teamTask == null) continue;
             var assignment = teamTask.Assignments.FirstOrDefault(a => a.UserId == me);
             if (assignment == null || assignment.State is AssignmentState.Rejected or AssignmentState.Completed) continue;
 
+            List<string>? seen;
             DateTime lastCommentUtc;
             lock (ProgressSync)
             {
                 var map = LoadProgress();
-                lastCommentUtc = map.TryGetValue(localId, out var e) && e != null ? e.LastCommentUtc : DateTime.MinValue;
+                var entry = map.TryGetValue(localId, out var e) ? e : null;
+                seen = entry?.SeenComments;
+                lastCommentUtc = entry?.LastCommentUtc ?? DateTime.MinValue;
             }
 
-            var fresh = teamTask.Comments.Where(c => c.AuthorId != me && c.CreatedUtc > lastCommentUtc)
+            var fresh = teamTask.Comments
+                .Where(c => c.AuthorId != me && (seen != null ? !seen.Contains(c.CommentId) : c.CreatedUtc > lastCommentUtc))
                 .OrderBy(c => c.CreatedUtc).ToList();
             if (fresh.Count == 0) continue;
 
@@ -575,12 +850,17 @@ internal static class PhoneMissionToolTeamToDo
 
             var lines = string.Join("\n", fresh.Select(c =>
                 $"- {(string.IsNullOrWhiteSpace(c.AuthorName) ? c.AuthorId : c.AuthorName)} ({c.CreatedUtc:yyyy-MM-dd HH:mm} UTC): {c.Body}"));
-            var body = record.Body.TrimEnd();
-            body += body.Contains("## Team To Do comments", StringComparison.Ordinal)
+            var body = (record.Body ?? "").TrimEnd();
+            body += body.Contains(CommentsHeader, StringComparison.Ordinal)
                 ? "\n" + lines
-                : "\n\n## Team To Do comments\n\n" + lines;
+                : "\n\n" + CommentsHeader + "\n\n" + lines;
             record.Body = body;
-            record.Updated = TaskStore.Iso(DateTime.UtcNow);
+            record.Updated = TaskStore.Iso(UtcNow());
+            if (!TaskStore.Save(record, out var error))
+            {
+                Log.LogStep($"PhoneMissionTool Team To Do: cannot add the comments to {localId} ({error})");
+                continue;
+            }
 
             var newest = fresh.Max(c => c.CreatedUtc);
             lock (ProgressSync)
@@ -593,46 +873,160 @@ internal static class PhoneMissionToolTeamToDo
                 }
 
                 entry.TeamTaskId = teamTaskId;
-                entry.LastUpdated = record.Updated; // the save below must not echo a progress comment
+                entry.LastUpdated = record.Updated; // the save above must not echo a progress comment
                 entry.LastCommentUtc = newest;
+                entry.SeenComments ??= new List<string>();
+                foreach (var c in fresh)
+                    if (!entry.SeenComments.Contains(c.CommentId)) entry.SeenComments.Add(c.CommentId);
+                entry.CommentBlock = string.IsNullOrWhiteSpace(entry.CommentBlock)
+                    ? lines
+                    : entry.CommentBlock!.TrimEnd() + "\n" + lines;
                 SaveProgress(map);
             }
-
-            if (!TaskStore.Save(record, out var error))
-                Log.LogStep($"PhoneMissionTool Team To Do: cannot add the comments to {localId} ({error})");
         }
     }
 
-    private static void TryComment(TeamToDoService service, string teamTaskId, string body)
+    /// <summary>Team To Do owns the lifecycle of a mirrored task: the model cannot pause it
+    /// (requires_supervisor, recurrence, a far suspended_until) or rename it away from the title
+    /// the boss sees.</summary>
+    internal static void NormalizeMappedTasks(TeamToDoService service)
     {
+        var me = service.MeId;
+        if (string.IsNullOrEmpty(me)) return;
+        List<(string LocalId, string TeamTaskId)> pairs;
+        lock (ProgressSync)
+        {
+            var map = LoadProgress();
+            pairs = map.Where(x => !string.IsNullOrWhiteSpace(x.Value?.TeamTaskId))
+                .Select(x => (x.Key, x.Value!.TeamTaskId!)).ToList();
+        }
+
+        var now = UtcNow();
+        var latestAllowed = now + TaskSchedulerService.RetryDelay + TimeSpan.FromMinutes(1);
+        foreach (var (localId, teamTaskId) in pairs)
+        {
+            if (string.Equals(TaskSchedulerService.CurrentTaskId, localId, StringComparison.OrdinalIgnoreCase)) continue;
+            var teamTask = service.Task(teamTaskId);
+            if (teamTask == null || !IsOpenForAgent(teamTask)) continue;
+            var record = TaskStore.Load(localId);
+            if (record == null || !string.IsNullOrWhiteSpace(record.Completed)) continue;
+
+            var changed = false;
+            if (record.RequiresSupervisor) { record.RequiresSupervisor = false; changed = true; }
+            if (!string.IsNullOrWhiteSpace(record.Recurrence)) { record.Recurrence = null; changed = true; }
+            if (!string.IsNullOrWhiteSpace(teamTask.Title) &&
+                !string.Equals(record.Title, teamTask.Title, StringComparison.Ordinal))
+            {
+                record.Title = teamTask.Title;
+                changed = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(record.SuspendedUntil) &&
+                DateTimeOffset.TryParse(record.SuspendedUntil, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var until) &&
+                until.UtcDateTime > latestAllowed)
+            {
+                record.SuspendedUntil = TaskStore.Iso(now + TaskSchedulerService.RetryDelay);
+                changed = true;
+            }
+
+            if (!changed) continue;
+            record.Updated = TaskStore.Iso(now);
+            if (!TaskStore.Save(record, out var error))
+            {
+                Log.LogStep($"PhoneMissionTool Team To Do: cannot normalise {localId} ({error})");
+                continue;
+            }
+
+            lock (ProgressSync)
+            {
+                var map = LoadProgress();
+                if (map.TryGetValue(localId, out var entry) && entry != null)
+                {
+                    entry.LastUpdated = record.Updated;
+                    SaveProgress(map);
+                }
+            }
+        }
+    }
+
+    private static bool TryComment(TeamToDoService service, string teamTaskId, string body)
+    {
+        if (!service.IsConnected) return false;
         try
         {
             service.AddComment(teamTaskId, body);
             Log.LogStep($"PhoneMissionTool Team To Do: comment on {teamTaskId}");
+            return true;
         }
         catch (Exception ex)
         {
             Log.LogStep($"PhoneMissionTool Team To Do: cannot comment on {teamTaskId} ({ex.Message})");
+            return false;
         }
     }
 
-    private static void TryComplete(TeamToDoService service, string teamTaskId, string note)
+    private static bool TryComplete(TeamToDoService service, string teamTaskId, string note)
     {
+        if (!service.IsConnected) return false;
         try
         {
             service.CompleteTask(teamTaskId, note);
             Log.LogStep($"PhoneMissionTool Team To Do: completed task {teamTaskId}");
+            return true;
         }
         catch (Exception ex)
         {
             Log.LogStep($"PhoneMissionTool Team To Do: cannot complete task {teamTaskId} ({ex.Message})");
+            return false;
         }
+    }
+
+    /// <summary>The task body as plain text for the Team To Do app: no markdown heading markers and
+    /// no copy of the boss comments.</summary>
+    internal static string ReadableBody(string? body)
+    {
+        var text = (body ?? "").Replace("\r\n", "\n");
+        var cut = text.IndexOf("\n" + CommentsHeader, StringComparison.Ordinal);
+        if (cut >= 0) text = text[..cut];
+        if (text.StartsWith(CommentsHeader, StringComparison.Ordinal)) text = "";
+
+        var sb = new StringBuilder();
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.TrimEnd();
+            var trimmed = line.TrimStart();
+            if (trimmed.StartsWith('#'))
+            {
+                var heading = trimmed.TrimStart('#').Trim();
+                if (heading.Length == 0) continue;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(heading).Append('\n');
+                continue;
+            }
+
+            sb.Append(line).Append('\n');
+        }
+
+        var result = sb.ToString().Trim();
+        while (result.Contains("\n\n\n", StringComparison.Ordinal))
+            result = result.Replace("\n\n\n", "\n\n");
+        return result;
+    }
+
+    private static string Hash(string text)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text ?? ""));
+        return Convert.ToHexString(bytes);
     }
 
     /// <summary>The outcome section of the task body ("## Esito"), or the whole body, trimmed to 1500 chars.</summary>
     internal static string Summary(TaskRecord record)
     {
         var body = (record.Body ?? "").Trim();
+        var cut = body.IndexOf("\n" + CommentsHeader, StringComparison.Ordinal);
+        if (cut >= 0) body = body[..cut].TrimEnd();
+        if (body.StartsWith(CommentsHeader, StringComparison.Ordinal)) body = "";
         var index = body.LastIndexOf("## Esito", StringComparison.OrdinalIgnoreCase);
         var text = index >= 0 ? body[(index + "## Esito".Length)..].Trim() : body;
         if (text.Length == 0) text = record.Title;

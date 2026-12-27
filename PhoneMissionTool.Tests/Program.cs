@@ -34,6 +34,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         if (args.Contains("--simulate")) return Simulations.Run();
+        if (args.Contains("--multisession")) return MultiSessionTests.Run();
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
         var sandbox = Path.Combine(temp, "sandbox");
@@ -494,6 +495,7 @@ internal static class Program
         record.Body = "## Stato attuale\nPreventivo in lavorazione.\n\n## Cosa è stato fatto\nRaccolti i dati.";
         record.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(1));
         TaskStore.Save(record, out _);
+        TaskStore.NotifyRunUpdated(record);
         PhoneMissionToolTeamToDo.HandleProgress(worker);
         PumpUntil(boss, worker, () => boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Any(c => c.AuthorId == "9"));
         var comments = boss.State.Tasks.First(t => t.TaskId == task.TaskId).Comments.Where(c => c.AuthorId == "9").ToList();
@@ -521,6 +523,7 @@ internal static class Program
         record.Completed = TaskStore.Iso(DateTime.UtcNow);
         record.Updated = TaskStore.Iso(DateTime.UtcNow.AddSeconds(2));
         TaskStore.Save(record, out _);
+        TaskStore.NotifyRunUpdated(record);
         PhoneMissionToolTeamToDo.HandleProgress(worker);
         PumpUntil(boss, worker, () => boss.State.Tasks.First(t => t.TaskId == task.TaskId).State == TaskState.CompletedByAssignees);
         var closed = boss.State.Tasks.First(t => t.TaskId == task.TaskId);
