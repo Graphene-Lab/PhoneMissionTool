@@ -73,6 +73,11 @@ internal static class PhoneMissionToolTeamToDo
         public DateTime LastCommentUtc { get; set; }
     }
 
+    /// <summary>Connection and state summary for the simulations and diagnostics.</summary>
+    internal static string DebugStatus => _service == null
+        ? _identity == null ? "no identity" : $"identity connected={_identity.IsConnected} userId={_identity.UserId}"
+        : $"service connected={_identity?.IsConnected} userId={_identity?.UserId} teams={_service.State.Teams.Count} lists={_service.State.Lists.Count} tasks={_service.State.Tasks.Count} memberships={_service.State.Memberships.Count} me={_service.MeId}";
+
     /// <summary>Current name of the agent contact (default "Steward").</summary>
     public static string DisplayName
     {
@@ -497,7 +502,13 @@ internal static class PhoneMissionToolTeamToDo
             }
             else
             {
-                if (DateTime.UtcNow - entry.LastPostUtc < ProgressInterval) return;
+                if (DateTime.UtcNow - entry.LastPostUtc < ProgressInterval)
+                {
+                    // Retried on a later tick: dropping the id would lose the update for good.
+                    PendingProgress.Enqueue(localId);
+                    return;
+                }
+
                 postProgress = true;
             }
         }

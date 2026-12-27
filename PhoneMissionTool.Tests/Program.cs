@@ -31,8 +31,9 @@ internal static class Program
         else { _fail++; Console.WriteLine($"  FAIL {name}"); }
     }
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        if (args.Contains("--simulate")) return Simulations.Run();
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
         var sandbox = Path.Combine(temp, "sandbox");
