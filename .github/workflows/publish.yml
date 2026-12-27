@@ -74,7 +74,7 @@ jobs:
           # policy on nuget.org must name Graphene-Lab/PhoneMissionTool and this workflow file
           # (publish.yml). To publish under another account, change this user and create its
           # policy; the push then runs as that account.
-          user: ken_kaneki_8991
+          user: kocahoctpa
       - name: Push to NuGet
         if: steps.core.outputs.available == 'true'
         shell: bash
