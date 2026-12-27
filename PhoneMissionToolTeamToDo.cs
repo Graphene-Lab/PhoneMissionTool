@@ -369,6 +369,13 @@ internal static class PhoneMissionToolTeamToDo
                 _identity = IdentityService.Create(entry, _passphrase, _displayName);
                 _service = new TeamToDoService(store, null, () => UtcNow());
                 _service.Connect(_identity.CreateTransport(), _displayName);
+                _identity.Context.OnRouterConnectionChange = connected =>
+                {
+                    // A dropped (or replaced) router session: the next tick re-syncs as soon as the
+                    // connection is back and, with nothing known yet, asks the boss for a snapshot.
+                    _syncRequested = false;
+                    if (connected) _lastDirectSyncUtc = DateTime.MinValue;
+                };
                 if (!string.IsNullOrWhiteSpace(previousName) &&
                     !string.Equals(previousName, _displayName, StringComparison.Ordinal))
                     _service.SetDisplayName(_displayName);

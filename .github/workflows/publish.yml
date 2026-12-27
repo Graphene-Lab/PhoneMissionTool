@@ -36,7 +36,21 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Check TeamToDo.Core on nuget.org
+        id: core
+        shell: bash
+        run: |
+          # Graphene.PhoneMissionTool depends on Graphene.TeamToDo.Core (published by the
+          # team-to-do repo's publish.yml). Until that package exists the NuGet publication is
+          # skipped with a warning; the plugin zip is shipped by plugin-release.yml either way.
+          if curl -sf https://api.nuget.org/v3-flatcontainer/graphene.teamtodo.core/index.json >/dev/null; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Graphene.TeamToDo.Core is not on nuget.org yet — NuGet publication of Graphene.PhoneMissionTool skipped. Create the nuget.org trusted-publishing policy for Graphene-Lab/team-to-do, tag team-to-do v*, then re-run this workflow."
+          fi
       - name: Pack
+        if: steps.core.outputs.available == 'true'
         shell: bash
         env:
           VER: ${{ github.ref_name }}
@@ -52,6 +66,7 @@ jobs:
           done
           test -n "$(ls ./out/*.nupkg 2>/dev/null)"
       - name: NuGet login (trusted publishing, no stored key)
+        if: steps.core.outputs.available == 'true'
         uses: NuGet/login@v1
         id: login
         with:
@@ -61,6 +76,7 @@ jobs:
           # policy; the push then runs as that account.
           user: ken_kaneki_8991
       - name: Push to NuGet
+        if: steps.core.outputs.available == 'true'
         shell: bash
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
