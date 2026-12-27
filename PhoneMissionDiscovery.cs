@@ -16,6 +16,7 @@ public static class PhoneMissionDiscovery
     private static readonly object Sync = new();
     private static (string host, int port)? _cached;
     private static DateTime _cachedAt = DateTime.MinValue;
+    private static bool _devSkipLogged;
     private static readonly TimeSpan HitTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan MissTtl = TimeSpan.FromSeconds(30);
 
@@ -37,7 +38,15 @@ public static class PhoneMissionDiscovery
         // Development mode (AIOrchestrator.DevMode): no LAN discovery, so a test run never reaches
         // a real PhoneMission by accident — only an explicitly configured address (dev setup or the
         // tool's settings file in PersistentData\dev) is used.
-        if (AIOrchestrator.DevMode.Enabled) return null;
+        if (AIOrchestrator.DevMode.Enabled)
+        {
+            if (!_devSkipLogged)
+            {
+                _devSkipLogged = true;
+                Log.LogStep("PhoneMissionDiscovery: mDNS discovery skipped — development mode (only an explicitly configured address is used)");
+            }
+            return null;
+        }
         lock (Sync)
         {
             if (_cachedAt != DateTime.MinValue)
@@ -80,6 +89,7 @@ public static class PhoneMissionDiscovery
             {
                 var result = found.Task.Result;
                 lock (Sync) { _cached = result; _cachedAt = DateTime.UtcNow; }
+                Log.LogStep($"PhoneMissionDiscovery: found http://{result.host}:{result.port}");
                 return result;
             }
         }

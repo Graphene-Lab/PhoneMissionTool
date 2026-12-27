@@ -43,6 +43,7 @@ internal static class PhoneMissionToolSettings
                 _url = string.IsNullOrWhiteSpace(u.GetString()) ? null : u.GetString()!.Trim();
             if (doc.RootElement.TryGetProperty("token", out var t) && t.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(t.GetString()))
                 _token = Setup.UnprotectSecret(t.GetString()!);
+            Log.LogStep($"PhoneMissionTool settings: loaded {file} — url='{_url ?? "(none)"}', token={(_token != null ? "set" : "empty")}");
         }
         catch (Exception ex)
         {
@@ -83,6 +84,7 @@ internal static class PhoneMissionToolSettings
             _url = cleanUrl;
             _token = cleanToken;
             _loaded = true;
+            Log.LogStep($"PhoneMissionTool settings: saved {file} — url='{cleanUrl ?? "(auto)"}', token={(cleanToken != null ? "set" : "empty")}");
         }
         PhoneMissionDiscovery.ResetCache();
     }

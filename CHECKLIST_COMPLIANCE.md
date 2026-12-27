@@ -44,7 +44,7 @@ Checked 2026-12-27 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 
 - OK — class `PhoneMissionTool`, package `Graphene.PhoneMissionTool`.
 - OK — public methods are declared directly on the class; the only inherited public member is `LoadSkill`.
-- OK — every public method calls `Log.LogStep` on entry and on outcome/failure.
+- OK — every public method calls `Log.LogStep` on entry and on outcome/failure, and each decision or state transition the tool makes for the agent (settings loaded/saved, setup rejected or connection test failed, outbox pending items and acks, triage outcome, mission-to-task create/update) has its own line, so the log reconstructs what the agent was doing.
 - OK — derives from `BaseAgentTool`; `IFileTool` is not implemented (no file handling).
 - OK — `[ToolPurpose(ToolPurpose.Telephony)]` declares the telephone-call work; `ToolPurpose.Telephony` was added to `API/ToolPurpose.cs` and to the list in `AGENT_TOOLS_GUIDE.md` in the same change.
 - OK — `GenerateDocumentationFile=True`; the XML file travels beside the assembly.

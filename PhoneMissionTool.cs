@@ -76,11 +76,18 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
             var url = answers != null && answers.TryGetValue("url", out var u) ? (u ?? "").Trim() : "";
             var token = answers != null && answers.TryGetValue("token", out var t) ? (t ?? "").Trim() : "";
             if (url.Length > 0 && (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")))
+            {
+                Log.LogStep($"PhoneMissionTool setup: rejected — URL not valid: {url}");
                 return SetupResult.Failure($"URL not valid: {url}");
+            }
             if (url.Length > 0)
             {
                 var error = PhoneMissionClient.TestConnectionAsync(url, token, CancellationToken.None).GetAwaiter().GetResult();
-                if (error != null) return SetupResult.Failure(error);
+                if (error != null)
+                {
+                    Log.LogStep($"PhoneMissionTool setup: connection test failed for {url} — {error}");
+                    return SetupResult.Failure(error);
+                }
             }
             PhoneMissionToolSettings.Save(url, token);
             PhoneMissionToolSettings.Reload();
@@ -89,6 +96,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
         }
         catch (Exception ex)
         {
+            Log.LogStep($"PhoneMissionTool setup: failed ({ex.GetType().Name}: {ex.Message})");
             return SetupResult.Failure(ex.Message);
         }
     }
@@ -415,6 +423,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
                     Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' triage answer was not valid JSON — retried at the next poll");
                     break;
                 }
+                Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' triaged — legitimate={triage.Legitimate}, actionRequired={triage.ActionRequired}, title='{triage.Title ?? ""}'");
                 if (triage.Legitimate && triage.ActionRequired)
                     ApplyTriage(entry, triage);
                 processed.Add(key);
@@ -422,6 +431,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
                 if (pendingOutbox.Contains(key)) await PhoneMissionClient.AckOutboxAsync(key, ct).ConfigureAwait(false);
                 count++;
             }
+            if (count > 0) Log.LogStep($"PhoneMissionTool: poll — {count} new mission(s) processed, {entries.Count} completed listed");
             return count;
         }
         catch (Exception ex)
@@ -494,6 +504,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
     {
         if (entry == null || !entry.IsBoss || string.IsNullOrWhiteSpace(entry.AgentName)) return;
         if (!PhoneMissionToolTeamToDo.IsDefaultName) return;
+        Log.LogStep($"PhoneMissionTool: boss mission '{entry.Mission}' names the agent '{entry.AgentName!.Trim()}'");
         PhoneMissionToolTeamToDo.SetAgentName(entry.AgentName!.Trim(), "mission " + entry.Mission);
     }
 
@@ -672,13 +683,20 @@ internal static class PhoneMissionClient
             if (!string.IsNullOrWhiteSpace(token))
                 request.Headers.TryAddWithoutValidation("X-PhoneMission-Token", token);
             using var response = await Http.SendAsync(request, ct).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode) return null;
-            return response.StatusCode == System.Net.HttpStatusCode.Unauthorized
+            if (response.IsSuccessStatusCode)
+            {
+                Log.LogStep($"PhoneMissionClient: connection test ok — {url}");
+                return null;
+            }
+            var reason = response.StatusCode == System.Net.HttpStatusCode.Unauthorized
                 ? $"PhoneMission refused the token (HTTP 401) at {url}"
                 : $"PhoneMission answered HTTP {(int)response.StatusCode} at {url}";
+            Log.LogStep($"PhoneMissionClient: connection test failed — {reason}");
+            return reason;
         }
         catch (Exception ex)
         {
+            Log.LogStep($"PhoneMissionClient: connection test failed at {url} ({ex.GetType().Name}: {ex.Message})");
             return $"cannot reach PhoneMission at {url} ({ex.Message})";
         }
     }
@@ -883,8 +901,14 @@ internal static class PhoneMissionClient
                 foreach (var item in doc.RootElement.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
                         set.Add(id.GetString()!);
+            if (set.Count > 0)
+                Log.LogStep($"PhoneMissionTool: outbox — {set.Count} pending item(s) on {BaseUrl}");
         }
-        catch { /* no outbox on this host: nothing to acknowledge */ }
+        catch (Exception ex)
+        {
+            /* no outbox on this host: nothing to acknowledge */
+            Log.LogStep($"PhoneMissionTool: outbox poll failed ({ex.GetType().Name}: {ex.Message})");
+        }
         return set;
     }
 
@@ -896,8 +920,12 @@ internal static class PhoneMissionClient
         try
         {
             await SendAsync(HttpMethod.Post, "/outbox/" + Uri.EscapeDataString(id) + "/ack", "", ct).ConfigureAwait(false);
+            Log.LogStep($"PhoneMissionTool: outbox item '{id}' acked on {BaseUrl}");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool: outbox ack failed for '{id}' ({ex.GetType().Name}: {ex.Message})");
+        }
     }
 
     public static async Task<string?> GetConversationAsync(int index, CompletedEntry entry, CancellationToken ct)
