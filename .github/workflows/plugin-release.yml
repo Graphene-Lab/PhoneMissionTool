@@ -40,6 +40,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Check out TeamToDo.Core (sibling project)
+        uses: actions/checkout@v4
+        with:
+          repository: Graphene-Lab/team-to-do
+          path: team-to-do
       - name: Tool checklist compliance
         shell: bash
         run: |
@@ -69,7 +74,7 @@ jobs:
           # Retry while the date-versioned dependency packages propagate on nuget.org.
           for i in 1 2 3 4 5 6; do
             dotnet build "${{ steps.info.outputs.proj }}" -c Release \
-              -p:RestoreForce=true && break
+              -p:RestoreForce=true -p:TeamToDoCoreProject=team-to-do/TeamToDo.Core/TeamToDo.Core.csproj && break
             echo "retry $i (waiting for dependency packages on nuget.org)..."
             sleep 60
           done
@@ -110,6 +115,8 @@ jobs:
               name = key.partition("/")[0]
               if name in closed:
                   continue
+              if targets[key].get("type") == "project":
+                  continue  # sibling project checked out by this workflow: staged from bin/ below
               print(key)
               for rel in targets.get(key, {}).get("runtime", {}):
                   dll = os.path.basename(rel)
@@ -127,7 +134,8 @@ jobs:
           TOOL="${{ steps.info.outputs.tool }}"
           PROJ="${{ steps.info.outputs.proj }}"
           for i in 1 2 3 4 5 6; do
-            dotnet pack "$PROJ" -c Release -o ./out -p:SkipNuGetPush=true -p:RestoreForce=true && break
+            dotnet pack "$PROJ" -c Release -o ./out -p:SkipNuGetPush=true -p:RestoreForce=true \
+              -p:TeamToDoCoreProject=team-to-do/TeamToDo.Core/TeamToDo.Core.csproj && break
             echo "retry $i (pack, waiting for dependency packages)..."
             sleep 60
           done
@@ -138,6 +146,11 @@ jobs:
           STAGE="/tmp/stage/$TOOL"
           mkdir -p "$STAGE"
           cp -r /tmp/nupkg/lib/net10.0/. "$STAGE/"
+          # The sibling project TeamToDo.Core is not a NuGet package here: its dll comes from the
+          # build output (a ProjectReference is not packed inside the plugin's own nupkg).
+          for f in bin/Release/net10.0/TeamToDo.Core.dll bin/Release/net10.0/TeamToDo.Core.xml; do
+            [ -f "$f" ] && cp "$f" "$STAGE/"
+          done
           # Unique dependency dlls + per-RID runtimes/ natives from the NuGet global
           # cache. `|| true` keeps the step alive when a "unique dep" is NOT a NuGet
           # package (a ProjectReference appears in the restore graph but has no cache

@@ -17,14 +17,20 @@
     <PackageTags>agent;tool;phonemission;calls;transcripts;tasks;llm;automation</PackageTags>
   </PropertyGroup>
 
+  <PropertyGroup>
+    <!-- The sibling TeamToDo.Core project; CI checks out Graphene-Lab/team-to-do into team-to-do/
+         and passes this path, so the plugin builds without the NuGet package. -->
+    <TeamToDoCoreProject Condition="'$(TeamToDoCoreProject)' == ''">..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj</TeamToDoCoreProject>
+  </PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\AIOrchestrator\AIOrchestrator.csproj" Condition="Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
-    <ProjectReference Include="..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj" Condition="Exists('..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj')" />
+    <ProjectReference Include="$(TeamToDoCoreProject)" Condition="Exists('$(TeamToDoCoreProject)')" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Graphene.AIOrchestrator" Version="1.*" Condition="!Exists('..\AIOrchestrator\AIOrchestrator.csproj')" />
-    <PackageReference Include="Graphene.TeamToDo.Core" Version="1.*" Condition="!Exists('..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj')" />
+    <PackageReference Include="Graphene.TeamToDo.Core" Version="1.*" Condition="!Exists('$(TeamToDoCoreProject)')" />
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
   </ItemGroup>
 
