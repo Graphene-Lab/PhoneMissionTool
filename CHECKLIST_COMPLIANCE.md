@@ -6,7 +6,7 @@ Checked 2026-12-27 against `AIOrchestrator/API/TOOL_CHECKLIST.md`.
 
 - OK — `PhoneMissionTool.csproj` uses the date-based `1.yy.MM.dd` version expression.
 - OK — both channels: `publish.yml` packs `Graphene.PhoneMissionTool` on a `v*` tag, `plugin-release.yml` publishes the host plugin zip on the same tag.
-- Open — not yet listed in the public store (`Graphene-Lab/AgentBridge-PluginStore`, `v1/plugins.json`): the entry is added with the first published release (waiting for the nuget.org trusted-publishing policy for this repository).
+- Open — not yet listed in the public store (`Graphene-Lab/AgentBridge-PluginStore`, `v1/plugins.json`): the nuget.org trusted-publishing policy exists and `Graphene.PhoneMissionTool` 1.26.12.27 is pushed; the store entry is added next.
 - OK — AIOrchestrator is referenced at sibling level (`..\AIOrchestrator\AIOrchestrator.csproj`, conditional) with the `Graphene.AIOrchestrator` package fallback; nothing is copied. `TeamToDo.Core` follows the same pattern (`..\team-to-do\TeamToDo.Core\TeamToDo.Core.csproj`, conditional, `Graphene.TeamToDo.Core` package fallback).
 - OK — `plugin-release.yml` strips the AIOrchestrator closure from the zip; the plugin folder never carries `AIOrchestrator.dll` or its dependency graph (`EncryptedMessaging` and `TeamToDo.Core` are unique dependencies and travel in the zip).
 - OK — no state next to the host executable or in `Tools/`: the poll watermark lives in the sandbox (`/.phonemission/state.json`), the Team To Do agent identity in `/.phonemission/agent.json`, its Team To Do state in `/.phonemission/teamtodo-state.json`, the progress mirror state in `/.phonemission/ttd-progress.json`; mission files belong to PhoneMission and are not written by the tool.

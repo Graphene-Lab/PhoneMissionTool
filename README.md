@@ -67,6 +67,11 @@ task — and creates or updates the task with the mission name as provenance (`m
 mission purpose in the body, the exact identifiers as `name_or_keys` (never person names) and the
 contact names in `contacts`.
 
+When the host exposes its outbox (`GET /outbox`), a mission already processed is acknowledged
+with `POST /outbox/{id}/ack` right away, and a newly processed one after its task is saved — so
+the host stops retrying it; a failed triage leaves the item pending for the next poll. Hosts
+without the endpoint are ignored.
+
 The poll is disabled when the host sets `Setup.BackgroundLoopsEnabled = false` (AIOffice).
 
 ## Publishing

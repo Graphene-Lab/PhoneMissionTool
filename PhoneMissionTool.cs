@@ -329,6 +329,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
             var entries = await PhoneMissionClient.GetCompletedAsync(ct).ConfigureAwait(false);
             if (entries.Count == 0) return 0;
             var processed = LoadProcessed();
+            var pendingOutbox = await PhoneMissionClient.GetPendingOutboxAsync(ct).ConfigureAwait(false);
             var count = 0;
             for (var i = 0; i < entries.Count; i++)
             {
@@ -336,7 +337,11 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
                 var entry = entries[i];
                 MaybeNameAgentFromBossMission(entry);
                 var key = KeyOf(entry);
-                if (processed.Contains(key)) continue;
+                if (processed.Contains(key))
+                {
+                    if (pendingOutbox.Contains(key)) await PhoneMissionClient.AckOutboxAsync(key, ct).ConfigureAwait(false);
+                    continue;
+                }
 
                 var conversation = await PhoneMissionClient.GetConversationAsync(i, entry, ct).ConfigureAwait(false);
                 string? answer;
@@ -359,6 +364,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup
                     ApplyTriage(entry, triage);
                 processed.Add(key);
                 SaveProcessed(processed);
+                if (pendingOutbox.Contains(key)) await PhoneMissionClient.AckOutboxAsync(key, ct).ConfigureAwait(false);
                 count++;
             }
             return count;
@@ -747,6 +753,37 @@ internal static class PhoneMissionClient
         if (!File.Exists(file)) return new();
         try { return JsonSerializer.Deserialize<List<CompletedEntry>>(File.ReadAllText(file), JsonOpts) ?? new(); }
         catch { return new(); }
+    }
+
+    /// <summary>Ids of the finished missions the host's outbox still considers pending (empty when the
+    /// host has no outbox endpoint, is not reachable, or is the local root).</summary>
+    public static async Task<HashSet<string>> GetPendingOutboxAsync(CancellationToken ct)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (!IsRemote) return set;
+        try
+        {
+            var json = await GetAsync("/outbox", ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                foreach (var item in doc.RootElement.EnumerateArray())
+                    if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                        set.Add(id.GetString()!);
+        }
+        catch { /* no outbox on this host: nothing to acknowledge */ }
+        return set;
+    }
+
+    /// <summary>Tells the host that the agent has processed an outbox item (idempotent; failures are
+    /// ignored — the host offers the item again at the next poll).</summary>
+    public static async Task AckOutboxAsync(string id, CancellationToken ct)
+    {
+        if (!IsRemote) return;
+        try
+        {
+            await SendAsync(HttpMethod.Post, "/outbox/" + Uri.EscapeDataString(id) + "/ack", "", ct).ConfigureAwait(false);
+        }
+        catch { }
     }
 
     public static async Task<string?> GetConversationAsync(int index, CompletedEntry entry, CancellationToken ct)
