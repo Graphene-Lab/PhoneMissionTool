@@ -35,7 +35,7 @@ internal static class Program
     {
         if (args.Contains("--simulate")) return Simulations.Run();
         if (args.Contains("--multisession")) return MultiSessionTests.Run();
-        if (args.Contains("--ecosystem")) return EcosystemSimulations.Run();
+        if (args.Contains("--ecosystem")) return EcosystemSimulations.Run(args);
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
         var sandbox = Path.Combine(temp, "sandbox");

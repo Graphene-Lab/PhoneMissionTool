@@ -36,6 +36,7 @@ internal static class EcosystemSimulations
     private static readonly List<string> _runFailures = new();
     private static readonly object LogLock = new();
     private static int _logLines;
+    private static readonly List<string> _keyLog = new();
 
     private static void Assert(bool condition, string name)
     {
@@ -104,8 +105,12 @@ internal static class EcosystemSimulations
         return true;
     }
 
-    public static int Run()
+    /// <param name="args">Command line; tokens after --ecosystem select scenarios (e.g.
+    /// "--ecosystem compaction contacts"); no token = every scenario.</param>
+    public static int Run(string[]? args = null)
     {
+        var selected = (args ?? Array.Empty<string>()).SkipWhile(a => a != "--ecosystem").Skip(1).ToArray();
+        bool Want(string name) => selected.Length == 0 || selected.Contains(name, StringComparer.OrdinalIgnoreCase);
         Console.OutputEncoding = Encoding.UTF8;
         Log.IsEnabled = true;
         _temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Ecosystem", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -130,6 +135,10 @@ internal static class EcosystemSimulations
             lock (LogLock)
             {
                 _logLines++;
+                if (line.Contains("ContextCompactor", StringComparison.Ordinal)
+                    || line.Contains("SessionClose: session close", StringComparison.Ordinal)
+                    || line.Contains("SessionCloseUpdater: contacts", StringComparison.Ordinal))
+                    _keyLog.Add(line);
                 if (Interesting(line))
                 {
                     var text = line.Length > 260 ? line[..260] + "…" : line;
@@ -191,18 +200,20 @@ internal static class EcosystemSimulations
         if (!connected) Console.WriteLine("  agent status: " + PhoneMissionToolTeamToDo.DebugStatus);
         Assert(connected, "the agent connects to the router");
 
-        PhoneCallFlow();
-        TeamTaskFlow();
-        BossChatNewTaskFlow();
-        BossChatOpenTaskFlow();
-        IllegitimateCallFlow();
-        ReworkFlow();
-        TwoTasksAtOnceFlow();
-        BossCancelFlow();
-        MemberRemovedFlow();
-        CommentDuringRunFlow();
-        ScheduledPromptFlow();
-        MultiTeamAfterRemovalFlow();
+        if (Want("calls")) PhoneCallFlow();
+        if (Want("team")) TeamTaskFlow();
+        if (Want("bosschat")) BossChatNewTaskFlow();
+        if (Want("opentask")) BossChatOpenTaskFlow();
+        if (Want("marketing")) IllegitimateCallFlow();
+        if (Want("rework")) ReworkFlow();
+        if (Want("two")) TwoTasksAtOnceFlow();
+        if (Want("cancel")) BossCancelFlow();
+        if (Want("removed")) MemberRemovedFlow();
+        if (Want("comment")) CommentDuringRunFlow();
+        if (Want("scheduler")) ScheduledPromptFlow();
+        if (Want("multiteam")) MultiTeamAfterRemovalFlow();
+        if (Want("compaction")) CompactionFlow();
+        if (Want("contacts")) ContactsCloseFlow();
 
         _boss.SaveSettings();
         TaskSchedulerService.Stop();
@@ -530,6 +541,117 @@ internal static class EcosystemSimulations
         _boss.RemoveMember(team.TeamId, _agentUserId);
         Assert(Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed) && (TaskStore.Load(local.Id)?.Body ?? "").Contains("## Team To Do closure"), 40000),
             "la rimozione dal team chiude il task locale");
+    }
+
+    private static void CompactionFlow()
+    {
+        Scenario("Compattazione della finestra di contesto in un giro reale (finestra ridotta) → riassunto a 7 sezioni → potatura gratuita → il task si chiude");
+        const string small = "MistralFunnelCtx";
+        var baseCfg = ProviderConfigs.Get(ProviderName);
+        ProviderConfigs.Upsert(new ProviderConfig
+        {
+            ProviderName = small,
+            Protocol = ProviderProtocol.OpenAI,
+            CacheType = ProviderCacheType.PrefixCache,
+            AgentInteractionMode = AIOrchestrator.AgentInteractionMode.API,
+            NoJsonResponseFormat = true,
+            ModelName = ModelName,
+            BaseAddress = baseCfg.BaseAddress,
+            EndPoint = baseCfg.EndPoint,
+            Timeout = baseCfg.Timeout,
+            PauseBetweenRequests = TimeSpan.Zero,
+            ContextWindow = 24000,
+            ApiKey = baseCfg.ApiKey
+        }, persist: false);
+
+        // A large contract (~52,000 chars ≈ 14,000 tokens): reading it fills most of the reduced window.
+        var contract = new StringBuilder();
+        contract.AppendLine("# Contratto di fornitura Rossi Srl — codice CTR-2026-118");
+        for (var i = 1; i <= 130; i++)
+        {
+            contract.AppendLine();
+            contract.AppendLine($"## Articolo {i}");
+            if (i == 7)
+                contract.AppendLine("Il corrispettivo complessivo è di 12.500 euro, IVA esclusa, pagabili a 60 giorni dalla consegna. Penale per ritardo: 2% dell'importo per ogni settimana di ritardo.");
+            contract.AppendLine($"Le parti si impegnano a rispettare gli obblighi dell'articolo {i} del presente contratto di fornitura, con consegna dei materiali presso il magazzino di Rossi Srl e verifica della qualità a cura del committente secondo le modalità concordate.");
+            contract.AppendLine($"Ogni variazione dell'articolo {i} deve essere comunicata per iscritto almeno cinque giorni lavorativi prima della scadenza prevista, salvo diverso accordo tra le parti.");
+        }
+        File.WriteAllText(Path.Combine(_sandbox, "contratto.md"), contract.ToString());
+
+        lock (LogLock) _keyLog.Clear();
+        TaskSchedulerTool.SchedulerProvider = small;
+        try
+        {
+            var team = _boss.CreateTeam("Compattazione", TeamMode.Simple);
+            var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+            var description = "Fai la sintesi del contratto: " +
+                "1) scrivi tre file di appunto, una riga ciascuno: /nota-1.md con 'nota uno', /nota-2.md con 'nota due', /nota-3.md con 'nota tre'; " +
+                "2) leggi il file /contratto.md; " +
+                "3) scrivi il file /sintesi-contratto.md con i punti chiave del contratto (codice contratto, importo complessivo, penale per ritardo), riportando i valori esatti; " +
+                "4) rileggi /sintesi-contratto.md per verificare e chiudi il task appena il file è scritto e verificato.";
+            var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Sintesi del contratto CTR-2026-118", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+            var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+            Assert(mirrored, "l'assegnazione viene specchiata");
+            if (!mirrored) return;
+            var local = LocalFor(ttd.TaskId)!;
+            var ran = WaitRun(local.Id, 1, 900000);
+            if (!ran) DumpRuns(local.Id);
+            Assert(ran, "giro dell'agent eseguito con la finestra ridotta (Mistral reale)");
+            var after = TaskStore.Load(local.Id);
+            Assert(after != null && !string.IsNullOrWhiteSpace(after.Completed), "l'agent chiude il task nel giro compattato");
+            var file = Path.Combine(_sandbox, "sintesi-contratto.md");
+            var content = File.Exists(file) ? File.ReadAllText(file) : "";
+            Assert(content.Contains("CTR-2026-118"), "la sintesi riporta il codice contratto CTR-2026-118");
+            Assert(content.Contains("12.500"), "la sintesi riporta l'importo complessivo 12.500 euro");
+            string[] lines;
+            lock (LogLock) lines = _keyLog.ToArray();
+            Assert(lines.Any(l => l.Contains("ContextCompactor: request")), "la compattazione scatta sulla finestra ridotta");
+            Assert(lines.Any(l => l.Contains("ContextCompactor: compacted")), "un solo riassunto a 7 sezioni sostituisce la parte vecchia");
+            Assert(lines.Any(l => l.Contains("ContextCompactor: pruned")), "il grande output letto viene potato senza chiamata LLM");
+        }
+        finally
+        {
+            TaskSchedulerTool.SchedulerProvider = ProviderName;
+            ProviderConfigs.Remove(small, persist: false);
+        }
+    }
+
+    private static void ContactsCloseFlow()
+    {
+        Scenario("Sessione con scheda contatto → la chiusura unica aggiorna la scheda (sezione contacts) con i dati della telefonata");
+        var card = ContactCard.FromParts(new ContactParts
+        {
+            Name = "Marco Verdi",
+            Phones = new List<ContactPhone> { new() { Number = "+39 347 5550101", Type = "mobile" } },
+            Emails = new List<string> { "marco.verdi@example.it" },
+            Notes = new List<string> { "Fornitore di imballaggi." }
+        }, null, DateTimeOffset.UtcNow, null, out var cardErrors);
+        Assert(cardErrors.Count == 0 && ContactsProvider.Save(card, null, out _), "la scheda contatto Marco Verdi viene creata");
+
+        WriteMission("imballaggi", "Sei Marco Verdi, titolare di VerdiPack. Chiami il fornitore per confermare il preventivo delle scatole.");
+        AppendCompleted("imballaggi", isBoss: false, agentName: null,
+            "**Caller:** Buongiorno, sono Marco Verdi di VerdiPack. Il mio nuovo numero di cellulare è +39 347 5550199 e la mia email aziendale è marco.verdi@verdipack.it (quella vecchia non la uso più). Vi confermo il preventivo per 200 scatole codice SC-2026-77 al prezzo di 3,50 euro l'una, consegna entro il 10 gennaio. Potete preparare la conferma?\n\n**Agent:** Certo, preparo la conferma.\n\n**Caller:** Grazie, arrivederci.");
+        var processed = PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Assert(processed == 1, "la telefonata di Marco Verdi viene processata (triage reale)");
+        var task = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == "imballaggi");
+        Assert(task != null, "la telefonata crea un task AIOrchestrator");
+        if (task == null) return;
+        task.Body = task.Body.TrimEnd() + "\n\n## Regole del task\n- Scrivi il file /conferma-SC-2026-77.md con la conferma del preventivo per 200 scatole a 3,50 euro l'una, consegna 10 gennaio, indirizzata a Marco Verdi.\n- Quando il file è scritto e verificato, chiudi il task.\n";
+        task.Updated = TaskStore.Iso(DateTime.UtcNow);
+        TaskStore.Save(task, out _);
+        lock (LogLock) _keyLog.Clear();
+        var ran = WaitRun(task.Id, 1, 900000);
+        if (!ran) DumpRuns(task.Id);
+        Assert(ran, "giro dell'agent eseguito (Mistral reale)");
+        var after = TaskStore.Load(task.Id);
+        Assert(after != null && !string.IsNullOrWhiteSpace(after.Completed), "l'agent chiude il task");
+        string[] lines;
+        lock (LogLock) lines = _keyLog.ToArray();
+        Assert(lines.Any(l => l.Contains("SessionClose: session close") && l.Contains("contacts")), "la chiusura unica chiede la sezione contacts (scheda contatto presentata all'agent)");
+        var updated = ContactsProvider.FindById(card.Uid);
+        Assert(updated != null && updated.Phones.Any(p => p.Number.Contains("5550199")), "la scheda contatto riceve il nuovo numero +39 347 5550199");
+        Assert(updated != null && updated.Emails.Any(e => e.Address.Equals("marco.verdi@verdipack.it", StringComparison.OrdinalIgnoreCase)), "la scheda contatto riceve la nuova email marco.verdi@verdipack.it");
+        Assert(updated != null && updated.Notes.ContainsKey("note-1") && updated.Validate().Count == 0, "la scheda aggiornata conserva la nota esistente ed è valida");
     }
 
     // ── helpers ──
