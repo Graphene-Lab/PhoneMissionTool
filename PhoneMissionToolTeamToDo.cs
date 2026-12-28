@@ -303,7 +303,8 @@ internal static class PhoneMissionToolTeamToDo
             if (!identity.IsConnected && UtcNow() - _lastReconnectUtc > TimeSpan.FromSeconds(15))
             {
                 _lastReconnectUtc = UtcNow();
-                IdentityService.ReEstablishConnection();
+                identity.Reconnect();
+                Log.LogStep($"PhoneMissionTool Team To Do: router connection lost for agent {_userId} — reconnect requested");
             }
 
             service.Tick();
@@ -1096,7 +1097,7 @@ internal static class PhoneMissionToolTeamToDo
             string title;
             if (target != null)
             {
-                target.Body = (target.Body ?? "").TrimEnd() + "\n\n## Team To Do messages\n\n- " + text;
+                target.Body = (target.Body ?? "").TrimEnd() + "\n\n## Team To Do messages\n\n- From the boss: " + text;
                 target.SuspendedUntil = null;
                 target.Updated = TaskStore.Iso(UtcNow());
                 if (!TaskStore.Save(target, out var error))
@@ -1111,7 +1112,7 @@ internal static class PhoneMissionToolTeamToDo
             {
                 title = text.Replace('\n', ' ');
                 if (title.Length > 60) title = title[..60].TrimEnd() + "…";
-                var created = TaskStore.Create(title, "## Team To Do message\n\n" + text, null, null, null, null,
+                var created = TaskStore.Create(title, "## Team To Do message\n\nFrom the boss: " + text, null, null, null, null,
                     ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
                 if (created == null)
                 {
