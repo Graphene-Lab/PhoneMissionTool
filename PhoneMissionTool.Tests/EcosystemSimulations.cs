@@ -56,7 +56,7 @@ internal static class EcosystemSimulations
         || line.Contains("PhoneMissionDiscovery", StringComparison.OrdinalIgnoreCase)
         || line.Contains("TaskSchedulerService", StringComparison.OrdinalIgnoreCase)
         || line.Contains("TaskStore", StringComparison.OrdinalIgnoreCase)
-        || line.Contains("SessionCloseUpdater", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("SessionClose", StringComparison.OrdinalIgnoreCase)
         || line.Contains("scheduler chat", StringComparison.OrdinalIgnoreCase)
         || line.Contains("RecordConversation", StringComparison.OrdinalIgnoreCase)
         || line.Contains("ContactStore", StringComparison.OrdinalIgnoreCase)
@@ -200,6 +200,9 @@ internal static class EcosystemSimulations
         TwoTasksAtOnceFlow();
         BossCancelFlow();
         MemberRemovedFlow();
+        CommentDuringRunFlow();
+        ScheduledPromptFlow();
+        MultiTeamAfterRemovalFlow();
 
         _boss.SaveSettings();
         TaskSchedulerService.Stop();
@@ -327,8 +330,9 @@ internal static class EcosystemSimulations
         Scenario("Chat del boss mentre un task è aperto → il messaggio entra nel task aperto → giro → chiusura");
         var team = _boss.CreateTeam("Semplice", TeamMode.Simple);
         var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
-        var description = "Aggiorna il listino: scrivi il file /listino.md con il nuovo listino. Il task si chiude solo dopo che il boss ha indicato lo sconto da applicare (arriverà un messaggio in chat, riportato nella sezione «Team To Do messages» del task). " +
-            "Nella prima esecuzione scrivi il listino base e segnala che attende lo sconto dal boss; non completare il task. Quando il messaggio del boss è presente nel task, applica lo sconto, aggiorna il file e chiudi il task.";
+        var description = "Aggiorna il listino: scrivi il file /listino.md con il listino base (Sonda A 12,00 €, Elettrodo B 12,00 €, Filtro C 12,00 €). " +
+            "Il task si chiude solo dopo che il boss ha indicato lo sconto da applicare (arriverà un messaggio in chat, riportato nella sezione «Team To Do messages» del task). " +
+            "Se il messaggio del boss non è ancora presente, scrivi il listino base e resta in attesa senza chiudere il task. Quando il messaggio del boss è presente nel task, applica lo sconto e le voci richieste, aggiorna il file e chiudi il task.";
         var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Aggiornare il listino", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
         var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
         Assert(mirrored, "l'assegnazione nel team Simple viene specchiata");
@@ -337,14 +341,88 @@ internal static class EcosystemSimulations
         local.SuspendedUntil = TaskStore.Iso(DateTime.UtcNow.AddSeconds(20));
         TaskStore.Save(local, out _);
         _boss.SendDirectMessage(_agentUserId, "Ricordati di applicare lo sconto rivenditori del 10%.");
-        Assert(Wait(() => (LocalFor(ttd.TaskId)?.Body ?? "").Contains("## Team To Do messages") && (LocalFor(ttd.TaskId)?.Body ?? "").Contains("sconto rivenditori"), 30000),
-            "il messaggio del boss entra nel task locale aperto");
+        _boss.SendDirectMessage(_agentUserId, "Aggiungi anche la voce spedizione: 25 €.");
+        Assert(Wait(() => (LocalFor(ttd.TaskId)?.Body ?? "").Contains("## Team To Do messages") && (LocalFor(ttd.TaskId)?.Body ?? "").Contains("sconto rivenditori") && (LocalFor(ttd.TaskId)?.Body ?? "").Contains("spedizione"), 30000),
+            "i due messaggi del boss entrano nel task locale aperto");
         var done = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 900000);
         if (!done) DumpRuns(local.Id);
         Assert(done, "il task viene chiuso dopo l'aggiornamento del boss");
         var file = Path.Combine(_sandbox, "listino.md");
-        Assert(File.Exists(file) && File.ReadAllText(file).Contains("sconto rivenditori", StringComparison.OrdinalIgnoreCase),
-            "il file listino.md contiene lo sconto rivenditori");
+        var content = File.Exists(file) ? File.ReadAllText(file) : "";
+        Assert(content.Contains("10%") && content.Contains("25"), "il file listino.md contiene lo sconto del 10% e la spedizione di 25 €");
+    }
+
+    private static void CommentDuringRunFlow()
+    {
+        Scenario("Commento del boss durante il giro dell'agent → il commento non si perde → giro successivo → chiusura");
+        var team = _boss.CreateTeam("Corsa", TeamMode.Workflow);
+        var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+        var description = "Prepara l'offerta per il cliente Bianchi: scrivi il file /offerta.md con la bozza (voce e importo). " +
+            "Il task si chiude solo dopo che il boss ha indicato lo sconto da applicare (arriverà un commento in Team To Do). " +
+            "Nella prima esecuzione scrivi la bozza e segnala che attende il boss; non completare il task. Quando il commento del boss è nel task, applica lo sconto, aggiorna il file e chiudi il task.";
+        var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Preparare l'offerta per Bianchi", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+        Assert(mirrored, "l'assegnazione viene specchiata");
+        if (!mirrored) return;
+        var local = LocalFor(ttd.TaskId)!;
+        var running = Wait(() => string.Equals(TaskSchedulerService.CurrentTaskId, local.Id, StringComparison.OrdinalIgnoreCase) && AgentHarness.ActiveExecutions > 0, 180000);
+        Assert(running, "il giro dell'agent è in corso");
+        _boss.AddComment(ttd.TaskId, "Applica lo sconto del 5% sul totale. Per il resto va bene: aggiorna il file e chiudi il task.");
+        var ran1 = WaitRun(local.Id, 1, 900000);
+        if (!ran1) DumpRuns(local.Id);
+        Assert(ran1, "primo giro dell'agent");
+        Assert(Wait(() => (LocalFor(ttd.TaskId)?.Body ?? "").Contains("sconto del 5%"), 30000),
+            "il commento arrivato durante il giro è nel corpo del task dopo il salvataggio del giro");
+        var done = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 900000);
+        if (!done) DumpRuns(local.Id);
+        Assert(done, "il task viene chiuso nel giro successivo");
+        var file = Path.Combine(_sandbox, "offerta.md");
+        Assert(File.Exists(file) && File.ReadAllText(file).Contains("5%"), "l'offerta contiene lo sconto del 5%");
+    }
+
+    private static void ScheduledPromptFlow()
+    {
+        Scenario("Task con uso del tool TaskSchedulerTool → crea un promemoria giornaliero → verificato");
+        var team = _boss.CreateTeam("Promemoria", TeamMode.Workflow);
+        var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+        var description = "Crea un promemoria giornaliero usando il tool TaskSchedulerTool.ScheduleTask: nome 'promemoria-listino', ogni giorno alle 09:00, con ripetizione attiva (repeat=true), istruzione 'Controlla il listino e aggiorna i prezzi'. " +
+            "Poi scrivi il file /promemoria.txt con il nome del task pianificato e chiudi il task appena il file è scritto.";
+        var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Creare un promemoria giornaliero", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+        Assert(mirrored, "l'assegnazione viene specchiata");
+        if (!mirrored) return;
+        var local = LocalFor(ttd.TaskId)!;
+        var done = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 900000);
+        if (!done) DumpRuns(local.Id);
+        Assert(done, "l'agent completa il task del promemoria");
+        var names = new TaskSchedulerTool().GetTaskNamesJson();
+        Assert(names.Contains("promemoria-listino"), "il tool TaskSchedulerTool ha creato il task pianificato 'promemoria-listino'");
+        Assert(File.Exists(Path.Combine(_sandbox, "promemoria.txt")), "l'agent scrive /promemoria.txt");
+    }
+
+    private static void MultiTeamAfterRemovalFlow()
+    {
+        Scenario("Dopo la rimozione da un team, task in due team diversi (Simple e Workflow) vengono specchiati e completati");
+        var teamA = _boss.CreateTeam("Squadra A", TeamMode.Simple);
+        var listA = _boss.Lists(teamA.TeamId).FirstOrDefault() ?? _boss.CreateList(teamA.TeamId, "Backlog");
+        var teamB = _boss.CreateTeam("Squadra B", TeamMode.Workflow);
+        var listB = _boss.Lists(teamB.TeamId).FirstOrDefault() ?? _boss.CreateList(teamB.TeamId, "Backlog");
+        var a = _boss.CreateTask(teamA.TeamId, listA.ListId, "Elenco squadra A", "Scrivi il file /squadra-a.md con le voci: alfa, beta. Chiudi il task appena il file è scritto.", DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var b = _boss.CreateTask(teamB.TeamId, listB.ListId, "Elenco squadra B", "Scrivi il file /squadra-b.md con le voci: gamma, delta. Chiudi il task appena il file è scritto.", DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var bothMirrored = Wait(() => LocalFor(a.TaskId) != null && LocalFor(b.TaskId) != null, 60000);
+        Assert(bothMirrored, "entrambe le assegnazioni vengono specchiate");
+        if (!bothMirrored) return;
+        var la = LocalFor(a.TaskId)!;
+        var lb = LocalFor(b.TaskId)!;
+        var doneA = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(la.Id)?.Completed), 900000);
+        var doneB = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(lb.Id)?.Completed), 900000);
+        if (!doneA) DumpRuns(la.Id);
+        if (!doneB) DumpRuns(lb.Id);
+        Assert(doneA && doneB, "entrambi i task vengono completati");
+        Assert(File.Exists(Path.Combine(_sandbox, "squadra-a.md")) && File.Exists(Path.Combine(_sandbox, "squadra-b.md")), "l'agent scrive entrambi i file");
+        Assert(Wait(() => (BossTask(a.TaskId).State is TaskState.CompletedByAssignees or TaskState.PendingApproval)
+                          && (BossTask(b.TaskId).State is TaskState.CompletedByAssignees or TaskState.PendingApproval), 40000),
+            "entrambi i task in Team To Do risultano completati in attesa di approvazione");
     }
 
     private static void IllegitimateCallFlow()
