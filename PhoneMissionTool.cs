@@ -599,6 +599,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
             sb.AppendLine("- legitimate=false for spam, scams, or any illegitimate or abusive request (asking for private keys, passwords, bank credentials, or asking to hide something from the supervisor);");
             sb.AppendLine("- actionRequired=true only when the call produced something the agent must do or remember (a callback, an appointment, a document to send, a request to answer);");
             sb.AppendLine("- nameOrKeys: exact identifiers that would reveal this task later (codes, phone numbers, practice numbers) — NEVER a person's name or surname;");
+            sb.AppendLine("- summary: copy verbatim every contact detail the caller gave or corrected (new phone numbers, e-mail addresses, name spellings), so the task and the contact card keep the exact values;");
             sb.AppendLine("- contacts: full names of the people involved, when known;");
             sb.AppendLine("- answer with the JSON object only, nothing else.");
             var (answer, _) = llm.SendQuery(sb.ToString(), useHistory: false, role: LLMUtility.SystemRole.None, forceJsonResponse: true);
