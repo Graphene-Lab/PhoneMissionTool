@@ -221,6 +221,7 @@ internal static class EcosystemSimulations
         if (Want("subagent")) SubagentFlow();
         if (Want("email")) EmailFlow();
         if (Want("errors")) ErrorFlow();
+        if (Want("callercontext")) CallerContextFlow();
 
         _boss.SaveSettings();
         TaskSchedulerService.Stop();
@@ -937,6 +938,73 @@ internal static class EcosystemSimulations
         }
     }
 
+    private static void CallerContextFlow()
+    {
+        Scenario("Contesto telefonico: chiamata da un numero → task con caller id → contesto pushato (phone + surname) → missione successiva con i task aperti → giro dell'agent → chiusura → contesto aggiornato; il task di Team To Do non entra nel contesto");
+        WriteMission("assistenza", "Sei Ambrogio, l'assistente di segreteria. Rispondi al telefono in italiano, cortese e conciso.");
+        const string callerNumber = "+39 333 765 4321";
+        const string normalized = "+393337654321";
+        AppendCompleted("assistenza", isBoss: false, agentName: "Ambrogio",
+            "**Caller:** Buongiorno, sono Mario Rossi. Chiamo per la pratica PRATICA-501: vorrei sapere a che punto è il riepilogo che mi avevate promesso.\n\n**Agent:** Certo signor Rossi, preparo il riepilogo della pratica PRATICA-501.\n\n**Caller:** Grazie, lo aspetto.",
+            caller: callerNumber);
+        var processed = PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Assert(processed == 1, "la chiamata viene processata (triage reale)");
+        var task = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == "assistenza");
+        Assert(task != null, "la chiamata crea il task AIOrchestrator");
+        if (task == null) return;
+        Console.WriteLine($"  task {task.Id}: '{task.Title}' callers=[{string.Join(", ", task.CallerIds)}] contacts=[{string.Join(", ", task.Contacts)}]");
+        Assert(task.CallerIds.Contains(normalized), "il task porta l'id chiamante della telefonata (normalizzato)");
+        Assert(task.Contacts.Any(c => c.Contains("Rossi", StringComparison.OrdinalIgnoreCase)), "il triage estrae il nome del chiamante nei contacts");
+
+        var entries = CallerContext.ReadAll().Entries;
+        Assert(entries.ContainsKey("phone:393337654321"), "il contesto pushato ha la chiave del numero chiamante");
+        Assert(entries.TryGetValue("phone:393337654321", out var phoneBlock) && phoneBlock!.Contains(task.Id) && phoneBlock.Contains("not entitled to know"),
+            "il blocco del numero porta il task aperto e l'istruzione di riservatezza");
+        Assert(entries.Keys.Any(k => k.StartsWith("surname:", StringComparison.OrdinalIgnoreCase) && entries[k].Contains(task.Id)), "il contesto pushato ha la chiave del cognome con lo stesso task");
+
+        // The mission message as MissionRunner builds it for the next call from that number.
+        var missionDir = Path.Combine(_root, "missions", "assistenza");
+        var mission = new Mission("assistenza", "Sei Ambrogio.", "Rispondi al telefono.", "Rispondi al telefono e aiuta il chiamante.", missionDir);
+        var interlocutor = ContactMemory.ResolveId(mission, normalized);
+        var block = CallerContext.Lookup(interlocutor, CallerContext.ContactName(mission, interlocutor));
+        var message = mission.WithCallerTasksContext(block).ComposeFirstMessage(DateTimeOffset.Now);
+        Assert(block != null && block.Contains(task.Id), "la chiamata in entrata dallo stesso numero riceve il task aperto");
+        Assert(message.Contains(CallerContext.ContextHeader) && message.Contains("```task"), "il messaggio della missione porta il blocco nel CONTEXT");
+        Assert(CallerContext.Lookup(ContactMemory.ResolveId(mission, "+390111111111"), null) == null, "un altro numero non riceve il contesto");
+        var outgoing = mission.Calling(normalized, "Mario Rossi");
+        Assert(CallerContext.Lookup(ContactMemory.ResolveId(outgoing, null), null)?.Contains(task.Id) == true, "la chiamata in uscita verso lo stesso numero riceve lo stesso task");
+
+        // A Team To Do task about a client is mirrored locally but has no caller id: it must not leak into the phone context.
+        var team = _boss.CreateTeam("Contesto telefono", TeamMode.Workflow);
+        var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+        var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Preparare il riepilogo per Rossi (Team To Do)", "Prepara il riepilogo per il cliente Mario Rossi: scrivi il file /team-rossi.md con tre righe e chiudi il task appena il file è scritto.", DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+        Assert(mirrored, "l'assegnazione di Team To Do viene specchiata in un task locale");
+        if (mirrored)
+        {
+            var local = LocalFor(ttd.TaskId)!;
+            var withTeamTask = CallerContext.ReadAll().Entries.TryGetValue("phone:393337654321", out var afterMirror) && afterMirror != null ? afterMirror : "";
+            Assert(!withTeamTask.Contains(local.Id), "il task di Team To Do (senza caller id né contatti) non entra nel contesto del chiamante");
+        }
+
+        // The agent runs the phone task and closes it: the context loses it.
+        var rules = "\n\n## Regole del task\n- Scrivi il file /pratica-501-riepilogo.md con il codice PRATICA-501 e il riepilogo della richiesta del signor Rossi.\n- Chiudi il task (completed con l'orario corrente) appena il file è scritto.\n";
+        task.Body = task.Body.TrimEnd() + rules;
+        task.Updated = TaskStore.Iso(DateTime.UtcNow);
+        TaskStore.Save(task, out _);
+        var ran = WaitRun(task.Id, 1, 900000);
+        if (!ran) DumpRuns(task.Id);
+        Assert(ran, "giro dell'agent sul task della telefonata (Mistral + FileTool)");
+        Assert(File.Exists(Path.Combine(_sandbox, "pratica-501-riepilogo.md")), "l'agent scrive il riepilogo con FileTool");
+        var after = TaskStore.Load(task.Id);
+        Assert(after != null && !string.IsNullOrWhiteSpace(after.Completed), "l'agent chiude il task");
+        PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var closedEntries = CallerContext.ReadAll().Entries;
+        Assert(!closedEntries.TryGetValue("phone:393337654321", out var closedBlock) || closedBlock == null || !closedBlock.Contains(task.Id),
+            "dopo la chiusura il task non è più nel contesto del numero");
+        Assert(CallerContext.Lookup(normalized, "Mario Rossi")?.Contains(task.Id) != true, "dopo la chiusura la missione successiva non riceve più quel task");
+    }
+
     // ── helpers ──
 
     private static void DumpRuns(string taskId)
@@ -1050,7 +1118,7 @@ internal static class EcosystemSimulations
         }));
     }
 
-    private static void AppendCompleted(string mission, bool isBoss, string? agentName, string conversation)
+    private static void AppendCompleted(string mission, bool isBoss, string? agentName, string conversation, string? caller = null)
     {
         var conv = Path.Combine(_root, "logs", mission + "-" + (++_seq) + ".md");
         File.WriteAllText(conv, $"# Session {mission}\n\n{conversation}\n");
@@ -1064,7 +1132,8 @@ internal static class EcosystemSimulations
             CallerTurns = 3,
             IsBoss = isBoss,
             AgentName = agentName,
-            Note = null
+            Note = null,
+            Caller = caller
         });
     }
 }
