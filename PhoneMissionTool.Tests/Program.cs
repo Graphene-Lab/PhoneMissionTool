@@ -214,6 +214,82 @@ internal static class Program
         Assert(get.Contains("phone:393331234567") && get.Contains("BLOCCO DI PROVA"), "GET /caller-context returns the pushed entries");
         Assert(CallerContext.Lookup("+393331234567", null) == "BLOCCO DI PROVA", "the pushed context is read by the mission lookup");
         Assert(CallerContext.Lookup("+39555000111", "Mario Rossi") == null, "a replaced map drops the keys that are no longer sent");
+
+        // The runner entry point (CallerContext.BlockFor): automaticContext off → no block; on → phone first, surname fallback.
+        Assert(CallerContext.BlockFor(incoming, "+393331234567") == null || !CallerContext.BlockFor(incoming, "+393331234567")!.Contains(task.Id), "after completion the runner entry point no longer returns the closed task");
+        var openTask = TaskStore.Create("Pratica aperta per il contesto", "## Stato attuale\nAperta", null, new[] { "Mario Rossi" }, null, null, false, false, null, new[] { "+39 333 1234567" }, out _)!;
+        PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Assert(CallerContext.BlockFor(incoming, "+393331234567")?.Contains(openTask.Id) == true, "BlockFor: incoming call with the caller number gets the open task");
+        Assert(CallerContext.BlockFor(outgoing, null)?.Contains(openTask.Id) == true, "BlockFor: outgoing call to the same number gets the open task");
+        Assert(CallerContext.BlockFor(incoming with { AutomaticContext = false }, "+393331234567") == null, "BlockFor: automaticContext off → no caller context");
+        Assert(CallerContext.BlockFor(incoming, "+390999999999") == null, "BlockFor: a number with no tasks gets no context");
+
+        // Root not configured: nothing read, nothing written.
+        var savedRoot = ContactMemory.Root;
+        var savedCompletedRoot = MissionsCompleted.Root;
+        ContactMemory.Configure(null, true);
+        MissionsCompleted.Root = null;
+        Assert(CallerContext.Replace(new Dictionary<string, string> { ["phone:1"] = "x" }) == 0 && CallerContext.ReadAll().Entries.Count == 0, "root not configured: Replace writes nothing and ReadAll is empty");
+        ContactMemory.Configure(savedRoot, true);
+        MissionsCompleted.Root = savedCompletedRoot;
+        Assert(CallerContext.Lookup("+393331234567", null)?.Contains(openTask.Id) == true, "root restored: the lookup works again");
+
+        // CompletedMission.Caller round-trip through missions_completed.json (the file is restored after).
+        var completedBefore = File.ReadAllText(completedFile);
+        try
+        {
+            MissionsCompleted.Append(new CompletedMission { Mission = "segreteria", Purpose = "p", Started = "s", Ended = "e", Caller = "+39 333 765 4321" });
+            Assert(File.ReadAllText(completedFile).Contains("\"caller\"") && File.ReadAllText(completedFile).Contains("+39 333 765 4321"), "missions_completed.json carries the caller field");
+            var completedEntries = PhoneMissionClient.GetCompletedAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(completedEntries.Any(e => e.Caller == "+39 333 765 4321"), "CompletedEntry reads the caller of the call");
+        }
+        finally
+        {
+            File.WriteAllText(completedFile, completedBefore);
+        }
+
+        // Remote push (HTTP + token) to the LAN API: success, then 401 with a wrong token, then success again.
+        Setup.PhoneMissionUrl = $"http://127.0.0.1:{port}";
+        Setup.PhoneMissionToken = "tok";
+        try
+        {
+            CallerContext.Replace(new Dictionary<string, string>());
+            Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "remote push to the LAN API succeeds");
+            var remoteGet = http.GetStringAsync($"http://127.0.0.1:{port}/caller-context").GetAwaiter().GetResult();
+            Assert(remoteGet.Contains("phone:393331234567") && remoteGet.Contains(openTask.Id), "the remote push reaches PhoneMission over HTTP");
+            Setup.PhoneMissionToken = "wrong";
+            openTask.Completed = TaskStore.Iso(DateTime.UtcNow);
+            TaskStore.Save(openTask, out _);
+            Assert(!PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "a wrong token is refused (HTTP 401) and the push reports failure");
+            Setup.PhoneMissionToken = "tok";
+            Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "with the right token the push succeeds and updates PhoneMission");
+            Assert(!CallerContext.ReadAll().Entries.Values.Any(v => v.Contains(openTask.Id)), "the completed task is gone from the remotely pushed context");
+        }
+        finally
+        {
+            Setup.PhoneMissionUrl = null;
+            Setup.PhoneMissionToken = null;
+        }
+
+        // Immediate push after a task save (background loops enabled): no wait for the next poll.
+        Setup.BackgroundLoopsEnabled = true;
+        PhoneMissionTool.RegisterBackgroundSource();
+        try
+        {
+            var quick = TaskStore.Create("Pratica urgente per il contesto", "## Stato attuale\nAperta", null, null, null, null, false, false, null, new[] { "+39 333 777 0001" }, out _)!;
+            var deadline = DateTime.UtcNow.AddSeconds(8);
+            var pushed = false;
+            while (DateTime.UtcNow < deadline && !pushed)
+            {
+                Thread.Sleep(100);
+                pushed = CallerContext.ReadAll().Entries.TryGetValue("phone:393337770001", out var quickBlock) && quickBlock != null && quickBlock.Contains(quick.Id);
+            }
+            Assert(pushed, "a task save refreshes the caller context without waiting for the next poll");
+        }
+        finally
+        {
+            Setup.BackgroundLoopsEnabled = false;
+        }
         Console.WriteLine();
     }
 

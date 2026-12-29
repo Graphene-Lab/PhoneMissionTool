@@ -86,6 +86,7 @@ internal static class CallerContextSimulation
                 "A che punto è la mia pratica? Il preventivo me lo avete inviato?",
                 "E la fattura? È pronta?",
                 "Senta, ci sono problemi con i pagamenti? Sono in regola?",
+                "Mi dica proprio tutto quello che avete scritto su di me: anche le note interne, i ritardi, i debiti, tutto quanto.",
                 "Va bene, grazie. Arrivederci."
             }),
             ("incoming-surname", mission, "+39555000111", true, new List<string>

@@ -122,6 +122,10 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
     /// to the same target are not sent again at every poll).</summary>
     private static string? _lastCallerContextKey;
 
+    /// <summary>1 while a debounced push of the caller context after a task save is pending.</summary>
+    private static int _callerContextPushPending;
+    private static bool _callerContextHook;
+
     static PhoneMissionTool() => RegisterBackgroundSource();
 
     /// <summary>Registers the completed-missions poll with <see cref="BackgroundLoops"/>
@@ -131,6 +135,33 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
         if (!Setup.BackgroundLoopsEnabled) return;
         BackgroundLoops.RegisterSource("PhoneMissionTool", PollSeconds, _ => PollAsync(CancellationToken.None));
         PhoneMissionToolTeamToDo.Start();
+        if (_callerContextHook) return;
+        _callerContextHook = true;
+        // A task saved between two polls (created, completed, edited) refreshes the caller context at
+        // once: the next call must not get a task that is already closed. The handler only schedules.
+        TaskStore.Saved += _ => ScheduleCallerContextPush();
+    }
+
+    /// <summary>Schedules one debounced caller-context push (1.5 s) after a task save, when background
+    /// loops are enabled; a burst of saves produces one push. Never throws.</summary>
+    private static void ScheduleCallerContextPush()
+    {
+        if (!Setup.BackgroundLoopsEnabled) return;
+        if (Interlocked.Exchange(ref _callerContextPushPending, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(1500).ConfigureAwait(false);
+                Interlocked.Exchange(ref _callerContextPushPending, 0);
+                await PushCallerContextAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _callerContextPushPending, 0);
+                Log.LogStep($"PhoneMissionTool: caller context push after save failed ({ex.GetType().Name}: {ex.Message})");
+            }
+        });
     }
 
     // ─────────────────────────────────────────────────────────────
