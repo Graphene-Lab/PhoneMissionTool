@@ -214,6 +214,10 @@ internal static class Program
         Assert(get.Contains("phone:393331234567") && get.Contains("BLOCCO DI PROVA"), "GET /caller-context returns the pushed entries");
         Assert(CallerContext.Lookup("+393331234567", null) == "BLOCCO DI PROVA", "the pushed context is read by the mission lookup");
         Assert(CallerContext.Lookup("+39555000111", "Mario Rossi") == null, "a replaced map drops the keys that are no longer sent");
+        var badPut = http.PutAsync($"http://127.0.0.1:{port}/caller-context",
+            new System.Net.Http.StringContent("{}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+        Assert((int)badPut.StatusCode == 400, "PUT /caller-context without the entries map is refused (400)");
+        Assert(CallerContext.Lookup("+393331234567", null) == "BLOCCO DI PROVA", "a refused PUT leaves the stored context untouched");
 
         // The runner entry point (CallerContext.BlockFor): automaticContext off → no block; on → phone first, surname fallback.
         Assert(CallerContext.BlockFor(incoming, "+393331234567") == null || !CallerContext.BlockFor(incoming, "+393331234567")!.Contains(task.Id), "after completion the runner entry point no longer returns the closed task");

@@ -1024,7 +1024,8 @@ internal static class PhoneMissionClient
             if (string.IsNullOrWhiteSpace(root)) return false;
             Directory.CreateDirectory(root);
             var file = Path.Combine(root, "caller-context.json");
-            var tmp = file + ".tmp";
+            // A unique temporary name: PhoneMission may write the same file from another process.
+            var tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var json = JsonSerializer.Serialize(new { updated = DateTimeOffset.UtcNow.ToString("O"), entries }, JsonOpts);
             File.WriteAllText(tmp, json, new UTF8Encoding(false));
             File.Move(tmp, file, overwrite: true);
