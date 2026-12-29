@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using AIOrchestrator;
 using AIOrchestrator.API;
+using AIOrchestrator.Background;
 using AIOrchestrator.Contacts;
 using AIOrchestrator.Tasks;
 using PhoneMission.Missions;
@@ -214,6 +215,12 @@ internal static class EcosystemSimulations
         if (Want("multiteam")) MultiTeamAfterRemovalFlow();
         if (Want("compaction")) CompactionFlow();
         if (Want("contacts")) ContactsCloseFlow();
+        if (Want("racecancel")) CancelDuringRunFlow();
+        if (Want("raceremove")) RemoveDuringRunFlow();
+        if (Want("recurrence")) RecurrenceFlow();
+        if (Want("subagent")) SubagentFlow();
+        if (Want("email")) EmailFlow();
+        if (Want("errors")) ErrorFlow();
 
         _boss.SaveSettings();
         TaskSchedulerService.Stop();
@@ -652,6 +659,282 @@ internal static class EcosystemSimulations
         Assert(updated != null && updated.Phones.Any(p => p.Number.Contains("5550199")), "la scheda contatto riceve il nuovo numero +39 347 5550199");
         Assert(updated != null && updated.Emails.Any(e => e.Address.Equals("marco.verdi@verdipack.it", StringComparison.OrdinalIgnoreCase)), "la scheda contatto riceve la nuova email marco.verdi@verdipack.it");
         Assert(updated != null && updated.Notes.ContainsKey("note-1") && updated.Validate().Count == 0, "la scheda aggiornata conserva la nota esistente ed è valida");
+    }
+
+    private static void CancelDuringRunFlow()
+    {
+        Scenario("Il boss annulla il task MENTRE l'agent sta lavorando → il task locale viene chiuso e il giro non lo riapre");
+        var team = _boss.CreateTeam("CorsaAnnulla", TeamMode.Workflow);
+        var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+        var description = "Prepara il documento per il cliente Verdi: scrivi il file /verdi-bozza.md con una bozza di due righe. " +
+            "Il task si chiude solo dopo la conferma del boss (arriverà un commento); nella prima esecuzione scrivi la bozza e resta in attesa senza chiudere il task.";
+        var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Documento Verdi (annullato durante il giro)", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+        Assert(mirrored, "l'assegnazione viene specchiata");
+        if (!mirrored) return;
+        var local = LocalFor(ttd.TaskId)!;
+        var running = Wait(() => string.Equals(TaskSchedulerService.CurrentTaskId, local.Id, StringComparison.OrdinalIgnoreCase) && AgentHarness.ActiveExecutions > 0, 180000);
+        Assert(running, "il giro dell'agent è in corso");
+        _boss.CancelTask(ttd.TaskId);
+        var ran = WaitRun(local.Id, 1, 900000);
+        if (!ran) DumpRuns(local.Id);
+        Assert(ran, "il giro in corso termina (nessun blocco)");
+        var closed = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 60000);
+        Assert(closed, "il task locale risulta chiuso dopo l'annullamento in corsa");
+        var after = TaskStore.Load(local.Id);
+        Assert(after != null && (after.Body ?? "").Contains("## Team To Do closure"), "la chiusura porta la sezione di chiusura di Team To Do");
+        Assert(Wait(() => BossTask(ttd.TaskId).State == TaskState.Cancelled, 30000), "in Team To Do il task è Cancelled");
+        Thread.Sleep(3000);
+        Assert(!string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), "dopo la fine del giro il task resta chiuso");
+        lock (RunLock) Assert(!_runFailures.Any(f => f.StartsWith(local.Id, StringComparison.OrdinalIgnoreCase)), "nessun RunFailed per l'annullamento in corsa");
+    }
+
+    private static void RemoveDuringRunFlow()
+    {
+        Scenario("Il boss rimuove l'agent dal team MENTRE sta lavorando → il task locale viene chiuso e il giro termina");
+        var team = _boss.CreateTeam("CorsaRimozione", TeamMode.Workflow);
+        var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+        var description = "Prepara il documento per il cliente Neri: scrivi il file /neri-bozza.md con una bozza di due righe. " +
+            "Il task si chiude solo dopo la conferma del boss (arriverà un commento); nella prima esecuzione scrivi la bozza e resta in attesa senza chiudere il task.";
+        var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Documento Neri (rimozione durante il giro)", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+        var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+        Assert(mirrored, "l'assegnazione viene specchiata");
+        if (!mirrored) return;
+        var local = LocalFor(ttd.TaskId)!;
+        var running = Wait(() => string.Equals(TaskSchedulerService.CurrentTaskId, local.Id, StringComparison.OrdinalIgnoreCase) && AgentHarness.ActiveExecutions > 0, 180000);
+        Assert(running, "il giro dell'agent è in corso");
+        _boss.RemoveMember(team.TeamId, _agentUserId);
+        var ran = WaitRun(local.Id, 1, 900000);
+        if (!ran) DumpRuns(local.Id);
+        Assert(ran, "il giro in corso termina (nessun blocco)");
+        var closed = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 60000);
+        Assert(closed, "il task locale risulta chiuso dopo la rimozione in corsa");
+        var after = TaskStore.Load(local.Id);
+        Assert(after != null && (after.Body ?? "").Contains("## Team To Do closure"), "la chiusura porta la sezione di chiusura di Team To Do");
+        lock (RunLock) Assert(!_runFailures.Any(f => f.StartsWith(local.Id, StringComparison.OrdinalIgnoreCase)), "nessun RunFailed per la rimozione in corsa");
+    }
+
+    private static void RecurrenceFlow()
+    {
+        Scenario("Task pianificati: ricorrenza giornaliera, sospensione, supervisore, effimeri (giorni simulati) e giro reale di un ricorrente e di uno autorizzato dal supervisore");
+        var now = DateTime.Now;
+
+        // (a) Recurrence: a daily task advances to the next day after a run and is not due before then.
+        var daily = TaskStore.Create("Controllo giornaliero listino", "## Stato attuale\nControllo del listino.\n", new[] { "LISTINO-GIORNO" }, Array.Empty<string>(), null, null, false, false, "daily", out var dailyError);
+        Assert(daily != null, $"task ricorrente creato ({dailyError ?? "ok"})");
+        if (daily == null) return;
+        Assert(daily.IsDue(now), "il task ricorrente è in scadenza appena creato");
+        Assert(TaskStore.AdvanceRecurrence(daily, now) && daily.SuspendedUntil != null, "AdvanceRecurrence fissa la prossima occorrenza");
+        var reloaded = TaskStore.Load(daily.Id)!;
+        Assert(!reloaded.IsDue(now.AddHours(23)), "dopo l'avanzamento non è in scadenza prima della prossima occorrenza");
+        Assert(reloaded.IsDue(now.AddDays(1).AddMinutes(2)), "dopo 24 ore torna in scadenza");
+        Assert(!TaskStore.Due(now).Any(t => t.Id == daily.Id), "TaskStore.Due non lo elenca prima del giorno dopo");
+        Assert(TaskStore.Due(now.AddDays(1).AddMinutes(2)).Any(t => t.Id == daily.Id), "TaskStore.Due lo elenca il giorno dopo");
+        TaskStore.Delete(daily.Id);
+
+        // (b) suspended_until: not due before, due after.
+        var suspended = TaskStore.Create("Task sospeso", "## Stato attuale\nIn attesa.\n", Array.Empty<string>(), Array.Empty<string>(), null, null, false, false, null, out _)!;
+        suspended.SuspendedUntil = TaskStore.Iso(DateTime.UtcNow.AddDays(2));
+        TaskStore.Save(suspended, out _);
+        Assert(!TaskStore.Load(suspended.Id)!.IsDue(DateTime.Now), "suspended_until nel futuro: non in scadenza");
+        Assert(TaskStore.Load(suspended.Id)!.IsDue(DateTime.Now.AddDays(2).AddMinutes(1)), "suspended_until passato: in scadenza");
+        TaskStore.Delete(suspended.Id);
+
+        // (c) requires_supervisor: not due until the supervisor answers; the answer enters the body.
+        var sup = TaskStore.Create("Decisione da supervisore", "## Stato attuale\nServe una decisione.\n", Array.Empty<string>(), Array.Empty<string>(), null, null, false, true, null, out _)!;
+        Assert(!sup.IsDue(DateTime.Now), "con requires_supervisor e senza risposta non è in scadenza");
+        Assert(TaskStore.AwaitingSupervisor().Any(t => t.Id == sup.Id), "compare fra i task in attesa del supervisore");
+        Assert(TaskStore.ApplySupervisorAnswer(sup.Id, "Autorizzo il pagamento fino a 500 euro.", out _), "la risposta del supervisore viene registrata");
+        var supAfter = TaskStore.Load(sup.Id)!;
+        Assert(supAfter.SupervisorAnswer != null && supAfter.Body.Contains("Risposta del supervisore") && supAfter.IsDue(DateTime.Now),
+            "dopo la risposta il task torna in scadenza e la risposta entra nel corpo");
+        Assert(TaskStore.AwaitingSupervisor().All(t => t.Id != sup.Id), "non è più in attesa del supervisore");
+        TaskStore.Delete(sup.Id);
+
+        // (d) ephemeral retention: completed ephemeral deleted after 7 days, completed normal after 365.
+        var eph = TaskStore.Create("Task effimero", "## Stato attuale\nx\n", Array.Empty<string>(), Array.Empty<string>(), null, null, true, false, null, out _)!;
+        eph.Completed = TaskStore.Iso(DateTime.UtcNow.AddDays(-8));
+        TaskStore.Save(eph, out _);
+        var normal = TaskStore.Create("Task normale chiuso", "## Stato attuale\nx\n", Array.Empty<string>(), Array.Empty<string>(), null, null, false, false, null, out _)!;
+        normal.Completed = TaskStore.Iso(DateTime.UtcNow.AddDays(-8));
+        TaskStore.Save(normal, out _);
+        var deleted = TaskStore.Cleanup(DateTime.Now);
+        Assert(deleted >= 1 && TaskStore.Load(eph.Id) == null, "il task effimero chiuso da 8 giorni viene eliminato");
+        Assert(TaskStore.Load(normal.Id) != null, "il task normale chiuso da 8 giorni resta");
+        TaskStore.Delete(normal.Id);
+
+        // (e) A real run of a daily recurring task: the agent does the work, does NOT close it; the
+        //     scheduler advances the recurrence to tomorrow.
+        var rec = TaskStore.Create("Controllo giornaliero scorte",
+            "## Stato attuale\nTask ricorrente giornaliero: scrivi il file /controllo-scorte.md con la riga 'Controllo scorte eseguito'. NON chiudere il task: è ricorrente e si ripeterà domani. Chiudi solo se il boss lo chiede esplicitamente.\n",
+            new[] { "SCORTE-GIORNO" }, Array.Empty<string>(), null, null, false, false, "daily", out _)!;
+        var ranRec = WaitRun(rec.Id, 1, 900000);
+        if (!ranRec) DumpRuns(rec.Id);
+        Assert(ranRec, "giro reale del task ricorrente");
+        var afterRec = TaskStore.Load(rec.Id)!;
+        Assert(string.IsNullOrWhiteSpace(afterRec.Completed), "l'agent non chiude il task ricorrente");
+        Assert(afterRec.SuspendedUntil != null && DateTimeOffset.TryParse(afterRec.SuspendedUntil, out var nextRec) && nextRec.LocalDateTime > DateTime.Now.AddHours(12),
+            $"dopo il giro la prossima occorrenza è domani ({afterRec.SuspendedUntil})");
+        Assert(!afterRec.IsDue(DateTime.Now), "il task ricorrente non è di nuovo in scadenza subito");
+        Assert(File.Exists(Path.Combine(_sandbox, "controllo-scorte.md")), "l'agent esegue il lavoro del task ricorrente");
+
+        // (f) Supervisor-gated task: not run until the answer; after the answer the scheduler runs it and it closes.
+        var supTask = TaskStore.Create("Pagamento da autorizzare",
+            "## Stato attuale\nServe l'autorizzazione del supervisore per pagare la fattura FT-2026-90 di 350 euro.\n## Cosa c'è da fare\nQuando la risposta del supervisore è nel task, scrivi il file /pagamento-FT-2026-90.md con l'esito e chiudi il task appena il file è scritto.\n",
+            new[] { "FT-2026-90" }, Array.Empty<string>(), null, null, false, true, null, out _)!;
+        Thread.Sleep(6000);
+        lock (RunLock) Assert(!_runs.Any(r => string.Equals(r, supTask.Id, StringComparison.OrdinalIgnoreCase)), "senza risposta del supervisore il task non viene eseguito");
+        TaskStore.ApplySupervisorAnswer(supTask.Id, "Autorizzo il pagamento della fattura FT-2026-90.", out _);
+        var supDone = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(supTask.Id)?.Completed), 900000);
+        if (!supDone) DumpRuns(supTask.Id);
+        Assert(supDone, "dopo la risposta del supervisore il task viene eseguito e chiuso");
+        Assert(File.Exists(Path.Combine(_sandbox, "pagamento-FT-2026-90.md")), "l'agent scrive l'esito del pagamento");
+    }
+
+    private static void SubagentFlow()
+    {
+        Scenario("Subagent nel giro dello scheduler → delega con launch_subagent → il subagent scrive il file → chiusura del subagent → il task si chiude");
+        TaskSchedulerTool.SchedulerSubagentNames = new[] { "FileTool" };
+        try
+        {
+            var team = _boss.CreateTeam("Subagent", TeamMode.Workflow);
+            var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+            var description = "Prepara il report settimanale usando un subagent: chiama launch_subagent con un prompt che gli chieda di scrivere il file /report-settimanale.md con tre righe (Lunedì: pianificazione, Mercoledì: produzione, Venerdì: verifica). " +
+                "Quando il subagent conferma che il file è scritto, verifica che /report-settimanale.md esista e chiudi il task.";
+            var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Report settimanale con subagent", description, DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+            var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+            Assert(mirrored, "l'assegnazione viene specchiata");
+            if (!mirrored) return;
+            var local = LocalFor(ttd.TaskId)!;
+            var ran = WaitRun(local.Id, 1, 900000);
+            if (!ran) DumpRuns(local.Id);
+            Assert(ran, "giro dell'agent con il subagent");
+            var after = TaskStore.Load(local.Id);
+            Assert(after != null && !string.IsNullOrWhiteSpace(after.Completed), "il task viene chiuso dopo la delega al subagent");
+            Assert(File.Exists(Path.Combine(_sandbox, "report-settimanale.md")), "il subagent scrive /report-settimanale.md");
+        }
+        finally
+        {
+            TaskSchedulerTool.SchedulerSubagentNames = [];
+        }
+    }
+
+    private static void EmailFlow()
+    {
+        Scenario("Email: fetch simulato → triage LLM reale → task → giro dell'agent → chiusura; una risposta sullo stesso thread aggiorna il task");
+        var oldResolver = EmailWatcher.Resolver;
+        var oldFetch = EmailWatcher.FetchOverride;
+        EmailWatcher.Resolver = new AuthResolver();
+        EmailWatcher.Provider = ProviderName;
+        try
+        {
+            // The override path processes every email above the watermark (0 at start): uid 101 is
+            // the first one, a legitimate authenticated message that asks for a confirmation.
+            EmailWatcher.FetchOverride = _ => Task.FromResult(new List<EmailMessage>
+            {
+                new()
+                {
+                    Uid = 101, From = "mario.rossi@fornitore.example.it", FromName = "Mario Rossi",
+                    Subject = "Richiesta conferma ordine ORD-2026-555",
+                    Text = "Buongiorno, sono Mario Rossi del fornitore. Confermate l'ordine ORD-2026-555 di 10 scatole a 25 euro l'una? Attendo una conferma scritta. Grazie.",
+                    MessageId = "<ord555@fornitore.example.it>", DkimSignature = "v=1; a=rsa-sha256; d=fornitore.example.it; s=sel; bh=x",
+                    Date = "2026-12-29 10:00:00 +01:00"
+                }
+            });
+            var processed = EmailWatcher.PollAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(processed == 1, "l'email viene processata (triage LLM reale)");
+            var task = TaskStore.LoadAll().FirstOrDefault(t => t.Title.Contains("ORD-2026-555", StringComparison.OrdinalIgnoreCase) || t.NameOrKeys.Any(k => k.Contains("ORD-2026-555", StringComparison.OrdinalIgnoreCase)));
+            Assert(task != null, "l'email crea un task AIOrchestrator");
+            if (task == null) return;
+            Console.WriteLine($"  task {task.Id}: '{task.Title}'");
+            task.Body = task.Body.TrimEnd() + "\n\n## Regole del task\n- Scrivi il file /risposta-ordine-ORD-2026-555.md con la conferma dell'ordine (10 scatole a 25 euro l'una) e chiudi il task appena il file è scritto.\n";
+            task.Updated = TaskStore.Iso(DateTime.UtcNow);
+            TaskStore.Save(task, out _);
+            var ran = WaitRun(task.Id, 1, 900000);
+            if (!ran) DumpRuns(task.Id);
+            Assert(ran, "giro dell'agent sul task nato dall'email");
+            Assert(File.Exists(Path.Combine(_sandbox, "risposta-ordine-ORD-2026-555.md")), "l'agent scrive la risposta all'email");
+            var afterRun = TaskStore.Load(task.Id);
+            Assert(afterRun != null && !string.IsNullOrWhiteSpace(afterRun.Completed), "il task nato dall'email viene chiuso");
+
+            // A reply on the same thread updates the existing task instead of creating a new one.
+            var countBefore = TaskStore.LoadAll().Count;
+            EmailWatcher.FetchOverride = _ => Task.FromResult(new List<EmailMessage>
+            {
+                new()
+                {
+                    Uid = 102, From = "mario.rossi@fornitore.example.it", FromName = "Mario Rossi",
+                    Subject = "Re: Richiesta conferma ordine ORD-2026-555",
+                    Text = "Sollecito: avete inviato la conferma? Grazie.",
+                    MessageId = "<ord555-reply@fornitore.example.it>", InReplyTo = "<ord555@fornitore.example.it>",
+                    DkimSignature = "v=1; a=rsa-sha256; d=fornitore.example.it; s=sel; bh=x", Date = "2026-12-29 11:00:00 +01:00"
+                }
+            });
+            var processedReply = EmailWatcher.PollAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(processedReply == 1, "la risposta viene processata (triage LLM reale)");
+            Assert(TaskStore.LoadAll().Count == countBefore, "la risposta sullo stesso thread non crea un nuovo task");
+            Assert((TaskStore.Load(task.Id)?.Body ?? "").Contains("## Aggiornamento"), "la risposta entra come Aggiornamento nel task esistente");
+        }
+        finally
+        {
+            EmailWatcher.FetchOverride = oldFetch;
+            EmailWatcher.Resolver = oldResolver;
+            EmailWatcher.Provider = null;
+        }
+    }
+
+    /// <summary>SPF/DKIM/DMARC records for the email scenario's sender domain: without them the
+    /// deterministic checks flag the message as Suspicious and the triage rejects it.</summary>
+    private sealed class AuthResolver : IDnsTxtResolver
+    {
+        public Task<List<string>> QueryTxtAsync(string name, CancellationToken ct)
+        {
+            var records = new List<string>();
+            if (string.Equals(name, "fornitore.example.it", StringComparison.OrdinalIgnoreCase))
+                records.Add("v=spf1 include:_spf.fornitore.example.it ~all");
+            else if (string.Equals(name, "_dmarc.fornitore.example.it", StringComparison.OrdinalIgnoreCase))
+                records.Add("v=DMARC1; p=quarantine");
+            else if (string.Equals(name, "sel._domainkey.fornitore.example.it", StringComparison.OrdinalIgnoreCase))
+                records.Add("v=DKIM1; k=rsa; p=AAA");
+            return Task.FromResult(records);
+        }
+    }
+
+    private static void ErrorFlow()
+    {
+        Scenario("Percorsi di errore: provider inesistente → RunFailed, il task resta aperto e riprova dopo RetryDelay; poi il giro buono chiude il task");
+        TaskSchedulerTool.SchedulerProvider = "ProviderInesistente";
+        try
+        {
+            var team = _boss.CreateTeam("Errori", TeamMode.Workflow);
+            var list = _boss.Lists(team.TeamId).FirstOrDefault() ?? _boss.CreateList(team.TeamId, "Backlog");
+            var ttd = _boss.CreateTask(team.TeamId, list.ListId, "Task dopo un errore del provider", "Scrivi il file /dopo-errore.md con la riga 'recuperato' e chiudi il task appena il file è scritto.", DateTime.UtcNow.AddDays(2), assigneeIds: new[] { _agentUserId });
+            var mirrored = Wait(() => LocalFor(ttd.TaskId) != null, 60000);
+            Assert(mirrored, "l'assegnazione viene specchiata");
+            if (!mirrored) return;
+            var local = LocalFor(ttd.TaskId)!;
+            var failed = Wait(() => { lock (RunLock) return _runFailures.Any(f => f.StartsWith(local.Id, StringComparison.OrdinalIgnoreCase)); }, 180000);
+            Assert(failed, "il giro con il provider inesistente fallisce e scatena RunFailed");
+            var afterFail = TaskStore.Load(local.Id);
+            Assert(afterFail != null && string.IsNullOrWhiteSpace(afterFail.Completed), "dopo il fallimento il task resta aperto");
+            Assert(afterFail != null && afterFail.SuspendedUntil != null && DateTimeOffset.TryParse(afterFail.SuspendedUntil, out var backoff) && backoff.LocalDateTime > DateTime.Now.AddSeconds(10),
+                $"dopo il fallimento il task riprova dopo RetryDelay ({afterFail?.SuspendedUntil})");
+            int failuresAfter;
+            lock (RunLock) failuresAfter = _runFailures.Count(f => f.StartsWith(local.Id, StringComparison.OrdinalIgnoreCase));
+            Thread.Sleep(6000);
+            lock (RunLock) Assert(_runFailures.Count(f => f.StartsWith(local.Id, StringComparison.OrdinalIgnoreCase)) == failuresAfter,
+                "nessun nuovo tentativo prima di RetryDelay (nessun loop stretto)");
+
+            TaskSchedulerTool.SchedulerProvider = ProviderName;
+            var done = Wait(() => !string.IsNullOrWhiteSpace(TaskStore.Load(local.Id)?.Completed), 900000);
+            if (!done) DumpRuns(local.Id);
+            Assert(done, "al tentativo successivo (provider buono) il task viene chiuso");
+            Assert(File.Exists(Path.Combine(_sandbox, "dopo-errore.md")), "l'agent scrive il file al tentativo riuscito");
+        }
+        finally
+        {
+            TaskSchedulerTool.SchedulerProvider = ProviderName;
+        }
     }
 
     // ── helpers ──
