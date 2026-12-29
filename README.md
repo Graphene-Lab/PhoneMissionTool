@@ -80,8 +80,17 @@ only during a quiet period with no agent working). For each new entry of `missio
 it reads the transcript, asks the LLM (one sequential call) whether the call was legitimate and
 whether it needs an action — an illegitimate or abusive request is rejected and never becomes a
 task — and creates or updates the task with the mission name as provenance (`mission`), the
-mission purpose in the body, the exact identifiers as `name_or_keys` (never person names) and the
-contact names in `contacts`.
+mission purpose in the body, the exact identifiers as `name_or_keys` (never person names), the
+contact names in `contacts` and the counterparty number as `caller_ids` (`caller` of the completed
+entry).
+
+Every poll also pushes the caller context of the open tasks to PhoneMission (`PUT /caller-context`
+remote, `<root>/caller-context.json` local; sent only when it changed, again right after a triage
+that changed a task): one entry per key, `phone:<digits>` for every `caller_ids` and
+`surname:<surname>` for every `contacts` name, with the task files inside a ```` ```task ```` fence
+and the instruction to use them silently without revealing internal details. A mission started later
+gives the voice agent the open tasks about the person on the line: the caller number first, the
+surname only as a fallback.
 
 When the host exposes its outbox (`GET /outbox`), a mission already processed is acknowledged
 with `POST /outbox/{id}/ack` right away, and a newly processed one after its task is saved — so

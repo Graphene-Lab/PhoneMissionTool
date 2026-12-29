@@ -54,6 +54,7 @@ internal static class Program
 
         LocalMissionTests(tool, root);
         CompletedAndPollTests(tool, root);
+        CallerContextTests(tool, root);
         ComplexFlowTests(tool, root);
         ApiModeTests(tool, root);
         SetupTests(tool);
@@ -117,6 +118,95 @@ internal static class Program
         Assert(task.NameOrKeys.Contains("PRATICA-77") && !task.NameOrKeys.Contains("Mario Rossi"), "keys carry the code, not the person name");
         Assert(task.Contacts.Contains("Mario Rossi"), "contact name stored in contacts");
         Assert(PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult() == 0, "second poll does not reprocess");
+        Console.WriteLine();
+    }
+
+    // ── Deterministic caller context for phone missions: caller id → tasks → PhoneMission context ──
+    private static void CallerContextTests(PhoneMissionTool tool, string root)
+    {
+        Console.WriteLine("Caller context (phone missions):");
+        var conv = Path.Combine(root, "logs", "conv-caller.md");
+        File.WriteAllText(conv, "# Session segreteria\n\n**Caller:** Mi richiami per la pratica.\n");
+        var completedFile = Path.Combine(root, "missions_completed.json");
+        var entries = JsonSerializer.Deserialize<List<Dictionary<string, object?>>>(File.ReadAllText(completedFile))!;
+        entries.Add(new Dictionary<string, object?>
+        {
+            ["mission"] = "segreteria",
+            ["purpose"] = "Richiamare i clienti",
+            ["conversationFile"] = conv,
+            ["started"] = "2026-12-29T09:00:00Z",
+            ["ended"] = "2026-12-29T09:03:00Z",
+            ["callerTurns"] = 3,
+            ["isBoss"] = false,
+            ["note"] = null,
+            ["caller"] = "0039 333 1234567"
+        });
+        File.WriteAllText(completedFile, JsonSerializer.Serialize(entries));
+        PhoneMissionTool.TriageOverride = (index, entry, ct) => Task.FromResult<string?>(
+            """{"legitimate":true,"actionRequired":true,"title":"Richiamare Rossi","summary":"Chiede un richiamo.","nameOrKeys":["PRATICA-91"],"contacts":["Mario Rossi"]}""");
+        Assert(PhoneMissionTool.PollAsync(CancellationToken.None).GetAwaiter().GetResult() == 1, "the call is triaged");
+        var task = TaskStore.LoadAll().Single(t => t.Title == "Richiamare Rossi");
+        Assert(task.CallerIds.SequenceEqual(new[] { "+393331234567" }), "the task carries the caller id of the call (normalized)");
+        PhoneMissionTool.TriageOverride = null;
+
+        Assert(File.Exists(Path.Combine(root, "caller-context.json")), "the poll pushes caller-context.json to the PhoneMission root");
+        var snapshot = CallerContext.ReadAll();
+        Assert(snapshot.Entries.ContainsKey("phone:393331234567") && snapshot.Entries.ContainsKey("surname:rossi"), "context keyed by caller id and surname");
+        var block = snapshot.Entries["phone:393331234567"];
+        Assert(block.Contains("INTERNAL CONTEXT") && block.Contains(task.Id) && block.Contains("PRATICA-91") && block.Contains("not entitled to know"), "context block carries the open task and the confidentiality instruction");
+
+        // Incoming call from that number: the first message carries the tasks block inside CONTEXT.
+        ContactMemory.Configure(root, true);
+        var incoming = new Mission("segreteria", "Sei Ambrogio, l'assistente.", "Contesto base.", "Rispondi al telefono.", Path.Combine(root, "missions", "segreteria"));
+        var interlocutor = ContactMemory.ResolveId(incoming, "+393331234567");
+        Assert(interlocutor == "+393331234567", "the interlocutor of an incoming call is the caller number");
+        var callerBlock = CallerContext.Lookup(interlocutor, CallerContext.ContactName(incoming, interlocutor));
+        Assert(callerBlock != null && callerBlock.Contains(task.Id), "Lookup returns the block of the caller number");
+        var firstMessage = incoming.WithCallerTasksContext(callerBlock).ComposeFirstMessage(new DateTimeOffset(2026, 12, 29, 9, 0, 0, TimeSpan.Zero));
+        Assert(firstMessage.Contains(CallerContext.ContextHeader) && firstMessage.Contains("```task") && firstMessage.Contains(task.Id), "the mission first message carries the open tasks in CONTEXT");
+        Assert(firstMessage.Contains("confidential") && firstMessage.Contains("Do not read them aloud") && firstMessage.Contains("not entitled to know"), "the block tells the voice agent to use the context silently and not reveal internal details");
+        Assert(firstMessage.IndexOf("ROLE", StringComparison.Ordinal) < firstMessage.IndexOf(CallerContext.ContextHeader, StringComparison.Ordinal) && firstMessage.IndexOf(CallerContext.ContextHeader, StringComparison.Ordinal) < firstMessage.IndexOf("OPENING", StringComparison.Ordinal), "the tasks are inside CONTEXT, before OPENING");
+
+        // Outgoing call to the same number: same deterministic context (the dialled number).
+        var outgoing = incoming.Calling("+393331234567", "Mario Rossi");
+        var outgoingNumber = ContactMemory.ResolveId(outgoing, null);
+        Assert(outgoingNumber == "+393331234567", "the interlocutor of an outgoing call is the dialled number");
+        Assert(CallerContext.Lookup(outgoingNumber, null)?.Contains(task.Id) == true, "the outgoing call gets the same tasks by number");
+
+        // Fallback: a task without caller id is found through the surname of the contact card.
+        var legacy = TaskStore.Create("Pratica senza id chiamante", "## Stato attuale\nAperta", new[] { "PRATICA-88" }, new[] { "Mario Rossi" }, null, null, false, false, null, out _)!;
+        Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "a new open task changes the caller context");
+        var afterPush = CallerContext.ReadAll();
+        Assert(afterPush.Entries.ContainsKey("surname:rossi") && afterPush.Entries["surname:rossi"].Contains(legacy.Id), "the surname entry carries the task without caller id");
+        Assert(!afterPush.Entries["phone:393331234567"].Contains(legacy.Id), "the phone entry carries only tasks with that caller id");
+        var cardJson = ContactMemory.ApplyReply("""{"name":"Mario Rossi","phones":["+39 555 000111"],"notes":["Prova"]}""", null, "+39555000111", DateTimeOffset.UtcNow, out _, "+39555000111");
+        var fallbackCard = ContactMemory.FileFor(incoming, "+39555000111")!;
+        ContactMemory.WriteAsync(fallbackCard, cardJson).GetAwaiter().GetResult();
+        var fallbackName = CallerContext.ContactName(incoming, "+39555000111");
+        Assert(fallbackName == "Mario Rossi", "the contact card of the number gives the surname for the fallback");
+        var fallback = CallerContext.Lookup("+39555000111", fallbackName);
+        Assert(fallback != null && fallback.Contains(legacy.Id), "fallback: the tasks are found by the surname when the number has no entry");
+        File.Delete(fallbackCard);
+
+        // A completed task leaves the context.
+        task.Completed = TaskStore.Iso(DateTime.UtcNow);
+        TaskStore.Save(task, out _);
+        Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "completing a task changes the caller context");
+        var afterClose = CallerContext.ReadAll();
+        Assert(!afterClose.Entries.TryGetValue("phone:393331234567", out var closedBlock) || !closedBlock.Contains(task.Id), "a completed task leaves the caller context");
+
+        // The LAN API: PUT /caller-context replaces the map, GET /caller-context reads it back.
+        var port = FreePort();
+        using var api = PhoneMissionApi.Start(new ApiSettings { Enabled = true, Port = port, Token = "tok" });
+        using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        http.DefaultRequestHeaders.TryAddWithoutValidation("X-PhoneMission-Token", "tok");
+        var put = http.PutAsync($"http://127.0.0.1:{port}/caller-context",
+            new System.Net.Http.StringContent("{\"entries\":{\"phone:393331234567\":\"BLOCCO DI PROVA\"}}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+        Assert(put.IsSuccessStatusCode, "PUT /caller-context succeeds");
+        var get = http.GetStringAsync($"http://127.0.0.1:{port}/caller-context").GetAwaiter().GetResult();
+        Assert(get.Contains("phone:393331234567") && get.Contains("BLOCCO DI PROVA"), "GET /caller-context returns the pushed entries");
+        Assert(CallerContext.Lookup("+393331234567", null) == "BLOCCO DI PROVA", "the pushed context is read by the mission lookup");
+        Assert(CallerContext.Lookup("+39555000111", "Mario Rossi") == null, "a replaced map drops the keys that are no longer sent");
         Console.WriteLine();
     }
 

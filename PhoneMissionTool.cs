@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AIOrchestrator.Background;
+using AIOrchestrator.Contacts;
 using AIOrchestrator.Tasks;
 
 namespace AIOrchestrator.API;
@@ -116,6 +117,10 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
 
     /// <summary>Model provider for the triage (default: the scheduler provider or the configured one).</summary>
     internal static string? Provider { get; set; }
+
+    /// <summary>JSON of the caller context last pushed to PhoneMission (unchanged entries are not
+    /// sent again at every poll).</summary>
+    private static string? _lastCallerContextJson;
 
     static PhoneMissionTool() => RegisterBackgroundSource();
 
@@ -389,6 +394,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
     {
         try
         {
+            await PushCallerContextAsync(ct).ConfigureAwait(false);
             var entries = await PhoneMissionClient.GetCompletedAsync(ct).ConfigureAwait(false);
             if (entries.Count == 0) return 0;
             var processed = LoadProcessed();
@@ -431,13 +437,40 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
                 if (pendingOutbox.Contains(key)) await PhoneMissionClient.AckOutboxAsync(key, ct).ConfigureAwait(false);
                 count++;
             }
-            if (count > 0) Log.LogStep($"PhoneMissionTool: poll — {count} new mission(s) processed, {entries.Count} completed listed");
+            if (count > 0)
+            {
+                Log.LogStep($"PhoneMissionTool: poll — {count} new mission(s) processed, {entries.Count} completed listed");
+                // The triage may have created or updated tasks: refresh the caller context at once.
+                await PushCallerContextAsync(ct).ConfigureAwait(false);
+            }
             return count;
         }
         catch (Exception ex)
         {
             Log.LogStep($"PhoneMissionTool: poll failed ({ex.GetType().Name}: {ex.Message})");
             return 0;
+        }
+    }
+
+    /// <summary>Pushes to PhoneMission the deterministic context of the open tasks, keyed by caller
+    /// id and by surname, so a phone mission gives the voice agent the tasks about the person on the
+    /// line. Only when the entries changed; never throws.</summary>
+    internal static async Task<bool> PushCallerContextAsync(CancellationToken ct)
+    {
+        try
+        {
+            var entries = TaskStore.CallerContextEntries();
+            var json = JsonSerializer.Serialize(entries);
+            if (json == _lastCallerContextJson) return false;
+            if (!await PhoneMissionClient.ReplaceCallerContextAsync(entries, ct).ConfigureAwait(false)) return false;
+            _lastCallerContextJson = json;
+            Log.LogStep($"PhoneMissionTool: caller context pushed — {entries.Count} key(s), {entries.Values.Sum(v => v.Length)} chars");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool: caller context push failed ({ex.GetType().Name}: {ex.Message})");
+            return false;
         }
     }
 
@@ -476,6 +509,7 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
         var source = $"PhoneMission \"{entry.Mission}\" — {entry.Purpose} ({entry.Started})";
         if (entry.IsBoss) source += " — call with the boss";
         var summary = (triage.Summary ?? "").Trim();
+        var callerId = PhoneNumbers.Normalize(entry.Caller);
         var existing = TaskStore.LoadAll().FirstOrDefault(t =>
             t.NameOrKeys.Any(k => keys.Any(x => string.Equals(k, x, StringComparison.OrdinalIgnoreCase))));
         if (existing != null)
@@ -484,16 +518,18 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
             existing.Updated = TaskStore.Iso(now);
             foreach (var k in keys)
                 if (!existing.NameOrKeys.Any(x => string.Equals(x, k, StringComparison.OrdinalIgnoreCase))) existing.NameOrKeys.Add(k);
+            if (callerId.Length > 0 && !existing.CallerIds.Any(c => PhoneNumbers.SameNumber(c, callerId))) existing.CallerIds.Add(callerId);
             TaskStore.Save(existing, out _);
-            Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' updated task {existing.Id}");
+            Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' updated task {existing.Id} (caller={(callerId.Length > 0 ? callerId : "none")})");
             return;
         }
 
         var body = "## Stato attuale\n" + source + "\n\n" + summary + "\n\n## Cosa è stato fatto\n\n## Cosa c'è da fare\n" + summary;
         var task = TaskStore.Create(triage.Title ?? entry.Mission, body, keys, contacts, null, entry.Mission,
-            ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
+            ephemeral: false, requiresSupervisor: false, recurrence: null,
+            callerIds: callerId.Length > 0 ? new[] { callerId } : null, out var error);
         if (task == null) Log.LogStep($"PhoneMissionTool: task not created ({error})");
-        else Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' created task {task.Id}");
+        else Log.LogStep($"PhoneMissionTool: mission '{entry.Mission}' created task {task.Id} (caller={(callerId.Length > 0 ? callerId : "none")})");
     }
 
     /// <summary>
@@ -618,6 +654,9 @@ public sealed class CompletedEntry
     public string? AgentName { get; set; }
     /// <summary>Free note.</summary>
     public string? Note { get; set; }
+    /// <summary>Counterparty phone number of the call (the caller for an incoming call, the dialled
+    /// number for an outgoing one): becomes the caller id of the task the triage creates.</summary>
+    public string? Caller { get; set; }
 }
 
 /// <summary>The PhoneMission connection: HTTP when the tool's settings file or
@@ -925,6 +964,41 @@ internal static class PhoneMissionClient
         catch (Exception ex)
         {
             Log.LogStep($"PhoneMissionTool: outbox ack failed for '{id}' ({ex.GetType().Name}: {ex.Message})");
+        }
+    }
+
+    /// <summary>Replaces the caller context stored on PhoneMission (the open tasks keyed by caller
+    /// id and surname) so a mission started later gives the voice agent the tasks about the person
+    /// on the line. Remote: PUT /caller-context; local root: the caller-context.json file.</summary>
+    public static async Task<bool> ReplaceCallerContextAsync(Dictionary<string, string> entries, CancellationToken ct)
+    {
+        try
+        {
+            if (IsRemote)
+            {
+                var body = JsonSerializer.Serialize(new { entries }, JsonOpts);
+                var reply = await SendAsync(HttpMethod.Put, "/caller-context", body, ct).ConfigureAwait(false);
+                if (reply.Contains("\"error\"", StringComparison.Ordinal))
+                {
+                    Log.LogStep($"PhoneMissionTool: caller context refused by {BaseUrl} ({reply})");
+                    return false;
+                }
+                return true;
+            }
+            var root = Root;
+            if (string.IsNullOrWhiteSpace(root)) return false;
+            Directory.CreateDirectory(root);
+            var file = Path.Combine(root, "caller-context.json");
+            var tmp = file + ".tmp";
+            var json = JsonSerializer.Serialize(new { updated = DateTimeOffset.UtcNow.ToString("O"), entries }, JsonOpts);
+            File.WriteAllText(tmp, json, new UTF8Encoding(false));
+            File.Move(tmp, file, overwrite: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool: caller context push failed ({ex.GetType().Name}: {ex.Message})");
+            return false;
         }
     }
 
