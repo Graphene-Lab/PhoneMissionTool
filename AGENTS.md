@@ -46,4 +46,7 @@ background to triage each finished call into a task of AIOrchestrator.
 ## Shipping
 
 Publishes a GitHub release zip **and** a NuGet package on a `v*` tag. Publish the `v*` tag
-(GitHub Release zip) before any host release that must ship it.
+(GitHub Release zip) before any host release that must ship it. Before pushing the tag, check on
+https://www.nuget.org/account/trustedpublishing that this repo's policy is **Active** (not pending
+activation): a policy in its 7-day window expires without a publish and the tag then fails at
+`NuGet/login` ("policy has expired"), so the package is not published.
