@@ -118,9 +118,9 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
     /// <summary>Model provider for the triage (default: the scheduler provider or the configured one).</summary>
     internal static string? Provider { get; set; }
 
-    /// <summary>JSON of the caller context last pushed to PhoneMission (unchanged entries are not
-    /// sent again at every poll).</summary>
-    private static string? _lastCallerContextJson;
+    /// <summary>Target and JSON of the caller context last pushed to PhoneMission (unchanged entries
+    /// to the same target are not sent again at every poll).</summary>
+    private static string? _lastCallerContextKey;
 
     static PhoneMissionTool() => RegisterBackgroundSource();
 
@@ -460,11 +460,11 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
         try
         {
             var entries = TaskStore.CallerContextEntries();
-            var json = JsonSerializer.Serialize(entries);
-            if (json == _lastCallerContextJson) return false;
+            var key = PhoneMissionClient.TargetKey + "|" + JsonSerializer.Serialize(entries);
+            if (key == _lastCallerContextKey) return false;
             if (!await PhoneMissionClient.ReplaceCallerContextAsync(entries, ct).ConfigureAwait(false)) return false;
-            _lastCallerContextJson = json;
-            Log.LogStep($"PhoneMissionTool: caller context pushed — {entries.Count} key(s), {entries.Values.Sum(v => v.Length)} chars");
+            _lastCallerContextKey = key;
+            Log.LogStep($"PhoneMissionTool: caller context pushed to {PhoneMissionClient.TargetKey} — {entries.Count} key(s), {entries.Values.Sum(v => v.Length)} chars");
             return true;
         }
         catch (Exception ex)
@@ -676,6 +676,9 @@ internal static class PhoneMissionClient
         : Setup.PhoneMissionToken;
 
     private static bool IsRemote => !string.IsNullOrWhiteSpace(ConfiguredUrl) || DiscoveredUrl() != null;
+
+    /// <summary>Where a push would go (URL or root), part of the unchanged-push cache key.</summary>
+    public static string TargetKey => IsRemote ? "url:" + BaseUrl : "root:" + (Root ?? "");
     private static string BaseUrl => !string.IsNullOrWhiteSpace(ConfiguredUrl)
         ? ConfiguredUrl!.TrimEnd('/')
         : (DiscoveredUrl() ?? "").TrimEnd('/');

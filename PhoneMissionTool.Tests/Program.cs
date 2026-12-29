@@ -36,6 +36,7 @@ internal static class Program
         if (args.Contains("--simulate")) return Simulations.Run();
         if (args.Contains("--multisession")) return MultiSessionTests.Run();
         if (args.Contains("--ecosystem")) return EcosystemSimulations.Run(args);
+        if (args.Contains("--caller-sim")) return CallerContextSimulation.Run(args);
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
         var sandbox = Path.Combine(temp, "sandbox");
@@ -194,6 +195,12 @@ internal static class Program
         Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "completing a task changes the caller context");
         var afterClose = CallerContext.ReadAll();
         Assert(!afterClose.Entries.TryGetValue("phone:393331234567", out var closedBlock) || !closedBlock.Contains(task.Id), "a completed task leaves the caller context");
+        Assert(!PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "an unchanged caller context is not pushed again");
+
+        // A national caller id entry matches the international caller number (suffix); short numbers never do.
+        CallerContext.Replace(new Dictionary<string, string> { ["phone:3331234567"] = "NAZIONALE", ["phone:12345"] = "CORTO" });
+        Assert(CallerContext.Lookup("+393331234567", null) == "NAZIONALE", "a national caller id entry matches the international caller number");
+        Assert(CallerContext.Lookup("+3912345", null) == null && CallerContext.Lookup("+39123456", null) == null, "a short number never matches by suffix");
 
         // The LAN API: PUT /caller-context replaces the map, GET /caller-context reads it back.
         var port = FreePort();
