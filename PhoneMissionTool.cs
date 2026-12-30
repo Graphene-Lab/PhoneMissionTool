@@ -490,6 +490,10 @@ public class PhoneMissionTool : BaseAgentTool, IToolQrSetup, IToolSetup
     {
         try
         {
+            // Open tasks created before caller ids existed get them from the address book of their contacts.
+            var backfilled = TaskStore.BackfillCallerIds(name =>
+                ContactsProvider.FindByNameOrKey(name, null).SelectMany(c => c.Phones).Select(p => p.Number));
+            if (backfilled > 0) Log.LogStep($"PhoneMissionTool: caller ids backfilled on {backfilled} task(s)");
             var entries = TaskStore.CallerContextEntries();
             var key = PhoneMissionClient.TargetKey + "|" + JsonSerializer.Serialize(entries);
             if (key == _lastCallerContextKey) return false;

@@ -12,6 +12,8 @@
     <ProjectReference Include="..\PhoneMissionTool.csproj" />
     <ProjectReference Include="..\..\AIOrchestrator\AIOrchestrator.csproj" />
     <ProjectReference Include="..\..\PhoneMission\src\PhoneMission.Core\PhoneMission.Core.csproj" />
+    <!-- The shared instructions the mission message reads at start-up: kept in step with PhoneMission.Core. -->
+    <None Include="..\..\PhoneMission\src\PhoneMission.Core\instructions.md" Link="instructions.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

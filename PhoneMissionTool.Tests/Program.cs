@@ -37,6 +37,8 @@ internal static class Program
         if (args.Contains("--multisession")) return MultiSessionTests.Run();
         if (args.Contains("--ecosystem")) return EcosystemSimulations.Run(args);
         if (args.Contains("--caller-sim")) return CallerContextSimulation.Run(args);
+        if (args.Length >= 3 && args[0] == "--push-live") return LivePush(args[1], args[2]);
+        if (args.Length >= 4 && args[0] == "--set-host-settings") return SetHostSettings(args[1], args[2], args[3]);
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
         var sandbox = Path.Combine(temp, "sandbox");
@@ -68,6 +70,54 @@ internal static class Program
 
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
+    }
+
+    /// <summary>Live check against a real PhoneMission API: pushes the caller context of a temp
+    /// sandbox (URL and token on the command line), verifies it with GET /caller-context and leaves
+    /// the host map empty again. Not part of the offline suite.</summary>
+    private static int LivePush(string url, string token)
+    {
+        Console.WriteLine($"Live caller-context push to {url}:");
+        var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.LivePush", Guid.NewGuid().ToString("N"));
+        var sandbox = Path.Combine(temp, "sandbox");
+        Directory.CreateDirectory(sandbox);
+        Setup.TrySetDocumentsPath(sandbox, out _);
+        Setup.BackgroundLoopsEnabled = false;
+        Setup.PhoneMissionRoot = null;
+        Setup.PhoneMissionUrl = url;
+        Setup.PhoneMissionToken = token;
+        try
+        {
+            var task = TaskStore.Create("Verifica contesto chiamante", "## Stato attuale\nAperta", null, new[] { "Mario Rossi" }, null, null, false, false, null, new[] { "+39 333 555 0101" }, out _)!;
+            var pushed = PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(pushed, "push to the live PhoneMission API succeeds");
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("X-PhoneMission-Token", token);
+            var get = http.GetStringAsync(url.TrimEnd('/') + "/caller-context").GetAwaiter().GetResult();
+            Assert(get.Contains("phone:393335550101") && get.Contains(task.Id), "GET /caller-context returns the pushed task");
+            Assert(get.Contains("INTERNAL CONTEXT") && get.Contains("not entitled to know"), "the pushed block carries the confidentiality instruction");
+            var restore = http.PutAsync(url.TrimEnd('/') + "/caller-context", new System.Net.Http.StringContent("{\"entries\":{}}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+            Assert(restore.IsSuccessStatusCode, "the live host map is restored to empty");
+        }
+        finally
+        {
+            Setup.PhoneMissionUrl = null;
+            Setup.PhoneMissionToken = null;
+            try { Directory.Delete(temp, true); } catch { }
+        }
+        Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
+        return _fail == 0 ? 0 : 1;
+    }
+
+    /// <summary>Writes the host settings file (PersistentData\phonemissiontool.json) with the URL and
+    /// the token protected as the host does: the argument is the host's PersistentData folder.</summary>
+    private static int SetHostSettings(string persistentDataDir, string url, string token)
+    {
+        Directory.CreateDirectory(persistentDataDir);
+        PhoneMissionToolSettings.FilePathOverride = Path.Combine(persistentDataDir, "phonemissiontool.json");
+        PhoneMissionToolSettings.Save(url, token);
+        Console.WriteLine($"settings saved: {PhoneMissionToolSettings.ConfigFile}");
+        return 0;
     }
 
     private static void LocalMissionTests(PhoneMissionTool tool, string root)
@@ -167,6 +217,8 @@ internal static class Program
         Assert(firstMessage.Contains(CallerContext.ContextHeader) && firstMessage.Contains("```task") && firstMessage.Contains(task.Id), "the mission first message carries the open tasks in CONTEXT");
         Assert(firstMessage.Contains("confidential") && firstMessage.Contains("Do not read them aloud") && firstMessage.Contains("not entitled to know"), "the block tells the voice agent to use the context silently and not reveal internal details");
         Assert(firstMessage.IndexOf("ROLE", StringComparison.Ordinal) < firstMessage.IndexOf(CallerContext.ContextHeader, StringComparison.Ordinal) && firstMessage.IndexOf(CallerContext.ContextHeader, StringComparison.Ordinal) < firstMessage.IndexOf("OPENING", StringComparison.Ordinal), "the tasks are inside CONTEXT, before OPENING");
+        Assert(firstMessage.Contains("only what the other person should hear", StringComparison.OrdinalIgnoreCase) && firstMessage.Contains("never speak your thoughts", StringComparison.OrdinalIgnoreCase),
+            "the mission message carries the shared rule against speaking the reasoning aloud");
 
         // Outgoing call to the same number: same deterministic context (the dialled number).
         var outgoing = incoming.Calling("+393331234567", "Mario Rossi");
@@ -294,6 +346,20 @@ internal static class Program
         {
             Setup.BackgroundLoopsEnabled = false;
         }
+
+        // Backfill: an open task with only contacts gets the caller id from the address book (contact card phone).
+        var backfillCard = ContactCard.FromParts(new ContactParts
+        {
+            Name = "Giulia Bianchi",
+            Phones = new List<ContactPhone> { new() { Number = "+39 333 555 0001" } }
+        }, null, DateTimeOffset.UtcNow, null, out _);
+        Assert(ContactStore.Save(backfillCard, null, out var cardError), $"contact card for the backfill saved ({cardError})");
+        var legacyTask = TaskStore.Create("Pratica vecchia per il contesto", "## Stato attuale\nAperta", null, new[] { "Giulia Bianchi" }, null, null, false, false, null, out _)!;
+        Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "a task without caller id changes the caller context");
+        var backfilledTask = TaskStore.Load(legacyTask.Id)!;
+        Assert(backfilledTask.CallerIds.SequenceEqual(new[] { "+393335550001" }), "push backfills the caller id of an open task from its contact card");
+        Assert(CallerContext.ReadAll().Entries.TryGetValue("phone:393335550001", out var legacyBlock) && legacyBlock != null && legacyBlock.Contains(legacyTask.Id), "the backfilled task is in the pushed phone context");
+        File.Delete(ContactMemory.FileFor(incoming, "+393335550001")!);
         Console.WriteLine();
     }
 
