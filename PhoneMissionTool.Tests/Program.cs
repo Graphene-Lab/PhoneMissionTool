@@ -38,6 +38,7 @@ internal static class Program
         if (args.Contains("--ecosystem")) return EcosystemSimulations.Run(args);
         if (args.Contains("--caller-sim")) return CallerContextSimulation.Run(args);
         if (args.Length >= 3 && args[0] == "--push-live") return LivePush(args[1], args[2]);
+        if (args.Length >= 4 && args[0] == "--push-real") return PushReal(args[1], args[2], args[3]);
         if (args.Length >= 4 && args[0] == "--set-host-settings") return SetHostSettings(args[1], args[2], args[3]);
         Console.WriteLine("PhoneMissionTool — offline tests\n");
         var temp = Path.Combine(Path.GetTempPath(), "PhoneMissionTool.Tests", Guid.NewGuid().ToString("N"));
@@ -104,6 +105,36 @@ internal static class Program
             Setup.PhoneMissionUrl = null;
             Setup.PhoneMissionToken = null;
             try { Directory.Delete(temp, true); } catch { }
+        }
+        Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
+        return _fail == 0 ? 0 : 1;
+    }
+
+    /// <summary>Live push from a real sandbox folder (e.g. the host's Documents) to a live PhoneMission API:
+    /// prints the tasks found and the host's caller-context map, leaving it in place for a real call.</summary>
+    private static int PushReal(string sandbox, string url, string token)
+    {
+        Console.WriteLine($"Live push from sandbox {sandbox} to {url}:");
+        Setup.TrySetDocumentsPath(sandbox, out _);
+        Setup.BackgroundLoopsEnabled = false;
+        Setup.PhoneMissionRoot = null;
+        Setup.PhoneMissionUrl = url;
+        Setup.PhoneMissionToken = token;
+        try
+        {
+            foreach (var t in TaskStore.LoadAll())
+                Console.WriteLine($"task {t.Id}: '{t.Title}' callers=[{string.Join(", ", t.CallerIds)}] contacts=[{string.Join(", ", t.Contacts)}] completed={(t.Completed ?? "no")}");
+            var pushed = PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult();
+            Assert(pushed, "push from the sandbox succeeds");
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("X-PhoneMission-Token", token);
+            var get = http.GetStringAsync(url.TrimEnd('/') + "/caller-context").GetAwaiter().GetResult();
+            Console.WriteLine(get.Length > 1500 ? get[..1500] + "…" : get);
+        }
+        finally
+        {
+            Setup.PhoneMissionUrl = null;
+            Setup.PhoneMissionToken = null;
         }
         Console.WriteLine($"\n{_ok}/{_total} passed, {_fail} failed");
         return _fail == 0 ? 0 : 1;
