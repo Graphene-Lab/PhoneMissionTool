@@ -7,8 +7,9 @@ each one into a task.
 This plugin is one half of the loop **PhoneMission ↔ PhoneMissionTool ↔ AIOrchestrator ↔ Team To
 Do** (a finished call becomes a task for the agent, the agent works on it and reports back to
 Team To Do). The cross-repo map is in the sibling PhoneMission repo: `docs/ecosystem.md` (plain
-words, with a diagram) and `docs/ecosystem-technical.md` (files, endpoints, rules, limits); the
-agent side is `AIOrchestrator/docs-dev/CONTACTS_TASKS_EMAIL.md`, the task side
+words, with a diagram) and `docs/ecosystem-technical.md` (files, endpoints, rules, limits); how the
+ecosystem works as a basic MES (Manufacturing Execution System) run by the AI is in `docs/mes.md`;
+the agent side is `AIOrchestrator/docs-dev/CONTACTS_TASKS_EMAIL.md`, the task side
 `team-to-do/docs/architecture.md`. **A change to the loop updates all of these documents in the
 same change** (see [AGENTS.md](AGENTS.md), non-negotiable 8).
 

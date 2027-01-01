@@ -19,7 +19,7 @@ background to triage each finished call into a task of AIOrchestrator.
 | a tool method or its XML docs | [AGENT_TOOLS_GUIDE](../AIOrchestrator/API/AGENT_TOOLS_GUIDE.md) |
 | the PhoneMission side (missions, contacts, missions_completed.json, LAN API) | the sibling `PhoneMission` repo (`README.md`, `src/PhoneMission.Core/Missions/`) |
 | the contacts, tasks, email poll and background loops of AIOrchestrator | [CONTACTS_TASKS_EMAIL](../AIOrchestrator/docs-dev/CONTACTS_TASKS_EMAIL.md) |
-| the ecosystem loop as a whole (call → task → Team To Do, caller/contact context, task index, journal) | the cross-repo map in the sibling PhoneMission repo: `docs/ecosystem.md` (plain words) and `docs/ecosystem-technical.md` (technical); the team side in `team-to-do/docs/architecture.md` |
+| the ecosystem loop as a whole (call → task → Team To Do, caller/contact context, task index, journal) | the cross-repo map in the sibling PhoneMission repo: `docs/ecosystem.md` (plain words), `docs/ecosystem-technical.md` (technical) and `docs/mes.md` (the ecosystem as a basic AI-run MES); the team side in `team-to-do/docs/architecture.md` |
 
 ## Non-negotiables
 
@@ -40,7 +40,8 @@ background to triage each finished call into a task of AIOrchestrator.
    `abstract` member: the dlls already shipped must keep loading.
 8. **The ecosystem documentation lives in six repositories and changes in all of them
    together**: PhoneMission `docs/ecosystem.md` + `docs/ecosystem-technical.md` (the cross-repo
-   map), AIOrchestrator `docs-dev/CONTACTS_TASKS_EMAIL.md`, this `README.md` (poll, triage, caller
+   map) + `docs/mes.md` (the ecosystem as a basic AI-run MES), AIOrchestrator
+   `docs-dev/CONTACTS_TASKS_EMAIL.md`, this `README.md` (poll, triage, caller
    context, Team To Do mirror and chat), team-to-do `docs/architecture.md` + user guides,
    OperatorPanelTool `README.md` + `CHECKLIST_COMPLIANCE.md`, Operator-Panel `README.md` +
    `project.md`. A change to the loop — a finished call becoming a task, the caller/contact
