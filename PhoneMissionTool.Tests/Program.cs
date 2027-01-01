@@ -585,6 +585,10 @@ internal static class Program
         Assert(path != null && path.EndsWith(".json"), "contact file is JSON under the unified contacts folder");
         ContactMemory.WriteAsync(path!, json).GetAwaiter().GetResult();
         Assert(ContactMemory.Read(path) == json, "card reads back");
+        // The Team To Do id on the card survives the rewrite at the end of a call (the model never writes it).
+        var withTeamToDo = json.Replace("\"updated\":", "\"teamToDoId\": \"1234567890\",\n  \"updated\":");
+        var rewritten = ContactMemory.ApplyReply("""{"name":"Mario Rossi","notes":["Richiama lunedì."]}""", withTeamToDo, "+393331234567", now, out var rewriteErrors);
+        Assert(rewritten != null && rewriteErrors.Count == 0 && rewritten.Contains("\"teamToDoId\": \"1234567890\""), "a call rewrite keeps the Team To Do id on the card");
         Assert(ContactMemory.ApplyReply("non json", null, "+393331234567", now, out var badErrors) == null && badErrors.Count > 0, "invalid reply reports errors (retry path)");
         Assert(ContactMemory.ApplyReply("NONE", null, "+393331234567", now, out _) == "", "NONE clears the contact");
 
