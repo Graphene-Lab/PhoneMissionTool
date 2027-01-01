@@ -4,6 +4,14 @@ Agent plugin for PhoneMission: list, read, create and start missions, read the f
 with their purpose and transcript, and poll the finished missions in the background to triage
 each one into a task.
 
+This plugin is one half of the loop **PhoneMission ↔ PhoneMissionTool ↔ AIOrchestrator ↔ Team To
+Do** (a finished call becomes a task for the agent, the agent works on it and reports back to
+Team To Do). The cross-repo map is in the sibling PhoneMission repo: `docs/ecosystem.md` (plain
+words, with a diagram) and `docs/ecosystem-technical.md` (files, endpoints, rules, limits); the
+agent side is `AIOrchestrator/docs-dev/CONTACTS_TASKS_EMAIL.md`, the task side
+`team-to-do/docs/architecture.md`. **A change to the loop updates all of these documents in the
+same change** (see [AGENTS.md](AGENTS.md), non-negotiable 8).
+
 ## Connection
 
 - **Local** (PhoneMission on this machine): `PHONEMISSION_ROOT` environment variable (exported by
@@ -70,8 +78,18 @@ mission) is not mirrored. A run that ends without saving the task still posts a 
 without changes" note. The files of the local task (`files:` in the frontmatter, up to 4 MB each)
 are attached to the Team To Do task the first time they are seen and again only when they change.
 A chat message from the paired boss is added to the open mirrored task (or becomes a new task when
-none is open) and gets a short reply in the user's language. While the router is unreachable the
-mirror rests and keeps the pending updates queued; progress entries of closed tasks are pruned.
+none is open) and gets a short reply in the user's language. A Team To Do task can carry
+**reference contacts** (full names, `contactNames`): they are copied into the local task's
+`contacts`, so the address book turns them into caller ids and the task reaches the deterministic
+phone context of that person (and the agent's chats). The Team To Do user id of the team members
+and known contacts whose display name matches a contact card is copied onto the card
+(`teamToDoId`, `SyncTeamToDoIds`): a chat message from such a contact (not the boss) becomes or
+extends a task that concerns only that person, and an unknown sender is ignored (Team To Do is
+privacy-first; only the boss may ask the agent about everything). The task created from a chat
+message carries the marker mission `team-todo-chat`: the scheduler gives the boss chat the index
+of all open tasks and of the last two closed ones, and a non-boss contact only the tasks that
+concern that person. While the router is unreachable the mirror rests and keeps the pending
+updates queued; progress entries of closed tasks are pruned.
 
 ## Background poll
 
@@ -97,7 +115,14 @@ with `POST /outbox/{id}/ack` right away, and a newly processed one after its tas
 the host stops retrying it; a failed triage leaves the item pending for the next poll. Hosts
 without the endpoint are ignored.
 
-The poll is disabled when the host sets `Setup.BackgroundLoopsEnabled = false` (AIOffice).
+The poll is disabled when the host sets `Setup.BackgroundLoopsEnabled = false` (AIOffice): no poll,
+no caller-context push and no Team To Do tick — the tool lives in AgentBridge, where the loops are
+enabled.
+
+The task created by a Team To Do chat message (`mission = team-todo-chat`) is a chat task: the
+scheduler gives the boss the index of every open task and of the last two closed ones (journal,
+`TaskStore.JournalPath`), so the boss can ask how a task was handled or how to close one; a
+non-boss contact gets only the tasks that concern that person.
 
 ## Publishing
 
