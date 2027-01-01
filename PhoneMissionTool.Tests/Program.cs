@@ -877,6 +877,69 @@ internal static class Program
             "the completion posts a comment with the outcome");
         Assert(closed.Assignments.Any(a => a.UserId == "9" && (a.CompletionNote ?? "").Contains("Preventivo di 1.200")),
             "the completion note is the outcome section");
+
+        // Punto 3: i contatti di riferimento del task Team To Do arrivano nei contatti del task locale
+        // (contesto telefonico deterministico: la rubrica trasforma i nomi in caller id).
+        var withContacts = boss.CreateTask(team.TeamId, list.ListId, "Pratica Rossi",
+            dueAt: DateTime.UtcNow.AddDays(1), assigneeIds: new[] { "9" }, approvalRequired: false,
+            contactNames: new[] { "Mario Rossi" });
+        PumpUntil(boss, worker, () => worker.State.Tasks.Any(t => t.TaskId == withContacts.TaskId));
+        PhoneMissionToolTeamToDo.HandleAssignments(worker);
+        var mirrored = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == "ttd:" + withContacts.TaskId);
+        Assert(mirrored != null && mirrored.Contacts.SequenceEqual(new[] { "Mario Rossi" }),
+            "the reference contacts of the Team To Do task are mirrored into the local task");
+        Assert(PhoneMissionTool.PushCallerContextAsync(CancellationToken.None).GetAwaiter().GetResult(), "caller context pushed with the mirrored task");
+        Assert(CallerContext.ReadAll().Entries.TryGetValue("surname:rossi", out var rossiBlock) && rossiBlock != null && rossiBlock.Contains(mirrored!.Id),
+            "the Team To Do task with a reference contact reaches the phone context by surname");
+
+        // Punto 6: il Team To Do id dei membri conosciuti viene copiato sulla scheda contatto con lo stesso nome
+        // (l'agent stesso, utente 9, non è un contatto di sé).
+        var bossCard = ContactCard.FromParts(new ContactParts { Name = "Boss", Phones = new List<ContactPhone> { new() { Number = "+39 333 000 0001" } } }, null, DateTimeOffset.UtcNow, null, out _);
+        Assert(ContactStore.Save(bossCard, null, out _), "contact card for the boss name saved");
+        PhoneMissionToolTeamToDo.SyncTeamToDoIds(worker);
+        Assert(ContactStore.LoadAll().FirstOrDefault(c => c.Name == "Boss")?.TeamToDoId == "1",
+            "the Team To Do id is copied onto the matching contact card");
+        Assert(ContactStore.LoadAll().FirstOrDefault(c => c.Name == "Steward") == null, "the agent itself is not linked as a contact");
+
+        // Punto 6: la chat da un contatto non-boss riconosciuto dal Team To Do id; uno sconosciuto è ignorato.
+        var marioCard = ContactCard.FromParts(new ContactParts { Name = "Mario Rossi", Phones = new List<ContactPhone> { new() { Number = "+39 333 000 0002" } } }, null, DateTimeOffset.UtcNow, null, out _);
+        marioCard.TeamToDoId = "2";
+        Assert(ContactStore.Save(marioCard, null, out _), "contact card with Team To Do id saved");
+        var annaCard = ContactCard.FromParts(new ContactParts { Name = "Anna Bianchi", Phones = new List<ContactPhone> { new() { Number = "+39 333 000 0003" } } }, null, DateTimeOffset.UtcNow, null, out _);
+        annaCard.TeamToDoId = "4";
+        Assert(ContactStore.Save(annaCard, null, out _), "second contact card with Team To Do id saved");
+        var pairingFile = Path.Combine(SandboxPath.Resolve("/.phonemission"), "teamtodo.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(pairingFile)!);
+        File.WriteAllText(pairingFile, """{"userId":"1","displayName":"Boss","entryPoint":"server.tc0.io"}""");
+        PhoneMissionToolPairing.Load();
+        Assert(PhoneMissionToolPairing.PairedUserId == "1", "pairing loaded (the boss is user 1)");
+        worker.State.KnownUsers.Add(new UserProfile { UserId = "2", DisplayName = "Mario Rossi", PublicKey = "PUB-2" });
+        worker.State.KnownUsers.Add(new UserProfile { UserId = "4", DisplayName = "Anna Bianchi", PublicKey = "PUB-4" });
+        worker.State.DirectMessages.Insert(0, new DirectMessage { FromUserId = "2", FromName = "Mario Rossi", ToUserId = "9", Body = "Come va la mia pratica?", CreatedUtc = DateTime.UtcNow });
+        worker.State.DirectMessages.Insert(0, new DirectMessage { FromUserId = "4", FromName = "Anna Bianchi", ToUserId = "9", Body = "Ho una domanda sulla mia pratica", CreatedUtc = DateTime.UtcNow });
+        worker.State.DirectMessages.Insert(0, new DirectMessage { FromUserId = "3", FromName = "Sconosciuto", ToUserId = "9", Body = "Ciao, sono un estraneo", CreatedUtc = DateTime.UtcNow });
+        PhoneMissionToolTeamToDo.HandleChat(worker);
+        var marioMirror = TaskStore.Load(mirrored!.Id);
+        Assert(marioMirror != null && marioMirror.Body.Contains("From Mario Rossi: Come va la mia pratica?"),
+            "a non-boss message is added to the open task that concerns that person");
+        var annaTask = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == TaskStore.TeamToDoChatMission && t.Body.Contains("Ho una domanda sulla mia pratica"));
+        Assert(annaTask != null && annaTask.Contacts.SequenceEqual(new[] { "Anna Bianchi" }) && annaTask.Body.Contains("From Anna Bianchi (Team To Do contact, not the boss)"),
+            "a non-boss message with no open task of that person creates a task that concerns that person");
+        Assert(!TaskStore.LoadAll().Any(t => t.Body.Contains("sono un estraneo")), "a chat message from an unknown sender is not turned into a task");
+        Assert(worker.State.DirectMessages.Any(m => m.FromUserId == "9" && m.ToUserId == "2") && worker.State.DirectMessages.Any(m => m.FromUserId == "9" && m.ToUserId == "4"),
+            "the agent replies to the known non-boss contacts in the chat");
+        Assert(worker.State.DirectMessages.Where(m => m.ToUserId == "9").All(m => m.ReadUtc != null), "the chat messages are marked read");
+
+        // Punto 5: con nessun task aperto, il messaggio del boss crea un task con il marcatore della
+        // chat (indice dei task per il boss).
+        var closedMirror = TaskStore.Load(mirrored.Id)!;
+        closedMirror.Completed = TaskStore.Iso(DateTime.UtcNow);
+        closedMirror.Updated = closedMirror.Completed;
+        TaskStore.Save(closedMirror, out _);
+        worker.State.DirectMessages.Insert(0, new DirectMessage { FromUserId = "1", FromName = "Boss", ToUserId = "9", Body = "Com'è andata la pratica chiusa?", CreatedUtc = DateTime.UtcNow });
+        PhoneMissionToolTeamToDo.HandleChat(worker);
+        var bossTask = TaskStore.LoadAll().FirstOrDefault(t => t.Mission == TaskStore.TeamToDoChatMission && t.Body.Contains("From the boss: Com'è andata la pratica chiusa?"));
+        Assert(bossTask != null, "a chat message from the boss creates a task marked as a Team To Do chat (boss index)");
         Console.WriteLine();
     }
 

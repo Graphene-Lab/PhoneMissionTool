@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AIOrchestrator.Contacts;
 using AIOrchestrator.Tasks;
 using TeamToDo.Core.Domain;
 using TeamToDo.Core.Localization;
@@ -337,6 +338,7 @@ internal static class PhoneMissionToolTeamToDo
 
             HandleAssignments(service);
             PullBossComments(service);
+            SyncTeamToDoIds(service);
             HandleChat(service);
             HandleProgress(service);
             NormalizeMappedTasks(service);
@@ -482,9 +484,27 @@ internal static class PhoneMissionToolTeamToDo
             // Simple teams assign directly (Accepted), workflow teams need the acceptance above.
             if (assignment.State is not (AssignmentState.Accepted or AssignmentState.InProgress)) continue;
 
-            if (LocalForTeamTask(task.TaskId) != null) continue;
+            var existingLocal = LocalForTeamTask(task.TaskId);
+            if (existingLocal != null)
+            {
+                // The reference contacts of the Team To Do task follow the local mirror: they are
+                // what makes the task reach the deterministic phone context (contacts → address
+                // book phones → caller id backfill → phone:<digits>). Without them a task about a
+                // client stays invisible to the call about that client.
+                var wanted = CleanContacts(task.ContactNames);
+                if (!wanted.SequenceEqual(existingLocal.Contacts, StringComparer.OrdinalIgnoreCase))
+                {
+                    existingLocal.Contacts = wanted;
+                    existingLocal.Updated = TaskStore.Iso(UtcNow());
+                    if (TaskStore.Save(existingLocal, out var syncError))
+                        Log.LogStep($"PhoneMissionTool Team To Do: contacts of {existingLocal.Id} synced from {task.TaskId} ({wanted.Count})");
+                    else
+                        Log.LogStep($"PhoneMissionTool Team To Do: cannot sync the contacts of {existingLocal.Id} ({syncError})");
+                }
+                continue;
+            }
             var body = $"## Team To Do task\n{task.Title}\n\n{(task.Description ?? "").Trim()}\n";
-            var created = TaskStore.Create(task.Title, body, null, null, null, MissionPrefix + task.TaskId,
+            var created = TaskStore.Create(task.Title, body, null, CleanContacts(task.ContactNames), null, MissionPrefix + task.TaskId,
                 ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
             if (created == null)
             {
@@ -1079,55 +1099,150 @@ internal static class PhoneMissionToolTeamToDo
         }
     }
 
-    /// <summary>Reads the boss chat messages: each becomes an instruction for the open mirrored task
-    /// (or a new task when none is open) and gets a short reply in the user's language.</summary>
+    /// <summary>Reads the unread chat messages: a message from the paired boss is an instruction for
+    /// the open mirrored task (or a new task) and gets a short reply; a message from another Team
+    /// To Do contact known to the agent's address book (the card carries the Team To Do id) becomes
+    /// a task that concerns that person only. An unknown sender is not answered: Team To Do is
+    /// privacy-first and keeps its own address book, and only the boss is entitled to talk to the
+    /// agent about everything — a non-qualified person could otherwise make the agent reveal
+    /// company data (see also AgentHarness' task index: a non-boss message gets only the tasks of
+    /// that person).</summary>
     internal static void HandleChat(TeamToDoService service)
     {
         var boss = PhoneMissionToolPairing.PairedUserId;
         if (string.IsNullOrWhiteSpace(boss)) return;
-        var unread = service.UnreadMessagesFrom(boss!);
-        if (unread.Count == 0) return;
-
-        foreach (var message in unread)
+        var senders = service.State.DirectMessages
+            .Where(m => m.ToUserId == service.MeId && m.ReadUtc == null && !string.IsNullOrWhiteSpace(m.FromUserId))
+            .Select(m => m.FromUserId)
+            .Distinct()
+            .ToList();
+        foreach (var sender in senders)
         {
-            var text = (message.Body ?? "").Trim();
-            if (text.Length == 0) continue;
-
-            var target = OpenLocalTask(service);
-            string title;
-            if (target != null)
+            var unread = service.UnreadMessagesFrom(sender);
+            if (unread.Count == 0) continue;
+            var isBoss = string.Equals(sender, boss, StringComparison.Ordinal);
+            var senderName = isBoss ? null : ContactsProvider.FindByTeamToDoId(sender)?.Name;
+            if (!isBoss && string.IsNullOrWhiteSpace(senderName))
             {
-                target.Body = (target.Body ?? "").TrimEnd() + "\n\n## Team To Do messages\n\n- From the boss: " + text;
-                target.SuspendedUntil = null;
-                target.Updated = TaskStore.Iso(UtcNow());
-                if (!TaskStore.Save(target, out var error))
-                {
-                    Log.LogStep($"PhoneMissionTool Team To Do: cannot add the message to {target.Id} ({error})");
-                    continue;
-                }
-
-                title = target.Title;
-            }
-            else
-            {
-                title = text.Replace('\n', ' ');
-                if (title.Length > 60) title = title[..60].TrimEnd() + "…";
-                var created = TaskStore.Create(title, "## Team To Do message\n\nFrom the boss: " + text, null, null, null, null,
-                    ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
-                if (created == null)
-                {
-                    Log.LogStep($"PhoneMissionTool Team To Do: cannot create a task from the chat message ({error})");
-                    continue;
-                }
+                Log.LogStep($"PhoneMissionTool Team To Do: chat message from an unknown sender ignored ({sender})");
+                service.MarkConversationRead(sender);
+                continue;
             }
 
-            TrySendChat(service, boss!, Localizer.Get(AgentLanguage(),
-                target != null ? L.AgentChatReceived : L.AgentChatNewTask, title));
-            Log.LogStep($"PhoneMissionTool Team To Do: chat message from the boss handled ({(target != null ? "task " + target.Id : "new task")})");
+            foreach (var message in unread)
+            {
+                var text = (message.Body ?? "").Trim();
+                if (text.Length == 0) continue;
+
+                var target = isBoss ? OpenLocalTask(service) : OpenLocalTaskFor(service, senderName!);
+                string title;
+                if (target != null)
+                {
+                    target.Body = (target.Body ?? "").TrimEnd() + "\n\n## Team To Do messages\n\n- From " + (isBoss ? "the boss" : senderName) + ": " + text;
+                    target.SuspendedUntil = null;
+                    target.Updated = TaskStore.Iso(UtcNow());
+                    if (!TaskStore.Save(target, out var error))
+                    {
+                        Log.LogStep($"PhoneMissionTool Team To Do: cannot add the message to {target.Id} ({error})");
+                        continue;
+                    }
+
+                    title = target.Title;
+                }
+                else
+                {
+                    title = text.Replace('\n', ' ');
+                    if (title.Length > 60) title = title[..60].TrimEnd() + "…";
+                    // The marker mission tells the scheduler chat that this task is a Team To Do chat
+                    // message: the boss gets the task index (every open task and the last two closed
+                    // ones), another contact gets only the tasks that concern that person.
+                    var body = isBoss
+                        ? "## Team To Do message\n\nFrom the boss: " + text
+                        : "## Team To Do message\n\nFrom " + senderName + " (Team To Do contact, not the boss): " + text;
+                    var created = TaskStore.Create(title, body, null, isBoss ? null : new[] { senderName! }, null,
+                        TaskStore.TeamToDoChatMission, ephemeral: false, requiresSupervisor: false, recurrence: null, out var error);
+                    if (created == null)
+                    {
+                        Log.LogStep($"PhoneMissionTool Team To Do: cannot create a task from the chat message ({error})");
+                        continue;
+                    }
+                }
+
+                TrySendChat(service, sender, Localizer.Get(AgentLanguage(),
+                    target != null ? L.AgentChatReceived : L.AgentChatNewTask, title));
+                Log.LogStep($"PhoneMissionTool Team To Do: chat message from {(isBoss ? "the boss" : senderName)} handled ({(target != null ? "task " + target.Id : "new task")})");
+            }
+
+            service.MarkConversationRead(sender);
         }
-
-        service.MarkConversationRead(boss!);
     }
+
+    /// <summary>The open local task that concerns the named person (a chat task of that person or an
+    /// open mirrored task whose reference contacts include the name): a non-boss message is added
+    /// only to the work of that person, never to another task.</summary>
+    private static TaskRecord? OpenLocalTaskFor(TeamToDoService service, string name)
+    {
+        TaskRecord? best = null;
+        foreach (var record in TaskStore.LoadAll())
+        {
+            if (!string.IsNullOrWhiteSpace(record.Completed)) continue;
+            if (!record.Contacts.Any(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase))) continue;
+            if (string.Equals(record.Mission, TaskStore.TeamToDoChatMission, StringComparison.OrdinalIgnoreCase))
+            {
+                if (best == null || string.CompareOrdinal(record.Updated, best.Updated) > 0) best = record;
+                continue;
+            }
+            var teamTaskId = MappedTeamTaskId(record.Id);
+            var teamTask = teamTaskId == null ? null : service.Task(teamTaskId);
+            if (teamTask != null && IsOpenForAgent(teamTask) && (best == null || string.CompareOrdinal(record.Updated, best.Updated) > 0)) best = record;
+        }
+        return best;
+    }
+
+    /// <summary>Copies the Team To Do user id onto the agent's contacts (the card's teamToDoId) for
+    /// the people the agent knows in Team To Do (team members, known contacts) whose full name
+    /// matches a contact card. Team To Do is privacy-first and keeps its own address book without
+    /// the rich contact data: the two address books are not merged, only this id crosses over, so
+    /// the agent can recognise a Team To Do sender (a non-boss contact) and the tasks that concern
+    /// that person. A person without a matching card stays unknown and is not answered.</summary>
+    internal static void SyncTeamToDoIds(TeamToDoService service)
+    {
+        try
+        {
+            var me = service.MeId;
+            var people = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var member in service.State.Memberships)
+                if (!string.IsNullOrWhiteSpace(member.UserId) && member.UserId != me && !string.IsNullOrWhiteSpace(member.DisplayName))
+                    people[member.UserId] = member.DisplayName.Trim();
+            foreach (var known in service.State.KnownUsers)
+                if (!string.IsNullOrWhiteSpace(known.UserId) && known.UserId != me && !string.IsNullOrWhiteSpace(known.DisplayName))
+                    people[known.UserId] = known.DisplayName.Trim();
+            if (people.Count == 0) return;
+
+            foreach (var card in ContactsProvider.LoadAll())
+            {
+                if (!string.IsNullOrWhiteSpace(card.TeamToDoId)) continue;
+                var match = people.FirstOrDefault(p => string.Equals(p.Value, card.Name, StringComparison.OrdinalIgnoreCase));
+                if (string.IsNullOrWhiteSpace(match.Key)) continue;
+                card.TeamToDoId = match.Key;
+                if (ContactsProvider.Save(card, null, out var error))
+                    Log.LogStep($"PhoneMissionTool Team To Do: contact '{card.Name}' linked to Team To Do id {match.Key}");
+                else
+                    Log.LogStep($"PhoneMissionTool Team To Do: cannot link contact '{card.Name}' to Team To Do id {match.Key} ({error})");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.LogStep($"PhoneMissionTool Team To Do: contact link sync failed ({ex.GetType().Name}: {ex.Message})");
+        }
+    }
+
+    private static List<string> CleanContacts(IEnumerable<string>? names) =>
+        (names ?? Enumerable.Empty<string>())
+            .Select(n => (n ?? "").Trim())
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     private static TaskRecord? OpenLocalTask(TeamToDoService service)
     {
