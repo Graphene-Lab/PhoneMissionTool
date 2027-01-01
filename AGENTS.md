@@ -38,13 +38,15 @@ background to triage each finished call into a task of AIOrchestrator.
    quiet period; never start a second LLM call in parallel.
 7. A new metadata goes in a class attribute (or a `virtual` member with a default) — never an
    `abstract` member: the dlls already shipped must keep loading.
-8. **The ecosystem documentation lives in four repositories and changes in all of them
+8. **The ecosystem documentation lives in six repositories and changes in all of them
    together**: PhoneMission `docs/ecosystem.md` + `docs/ecosystem-technical.md` (the cross-repo
    map), AIOrchestrator `docs-dev/CONTACTS_TASKS_EMAIL.md`, this `README.md` (poll, triage, caller
-   context, Team To Do mirror and chat), team-to-do `docs/architecture.md` + user guides. A change
-   to the loop — a finished call becoming a task, the caller/contact context, the Team To Do
-   mirror or chat, the task index, the journal — updates every one of them in the same change.
-   A loop change documented in one repository only is an unfinished change.
+   context, Team To Do mirror and chat), team-to-do `docs/architecture.md` + user guides,
+   OperatorPanelTool `README.md` + `CHECKLIST_COMPLIANCE.md`, Operator-Panel `README.md` +
+   `project.md`. A change to the loop — a finished call becoming a task, the caller/contact
+   context, the Team To Do mirror or chat, the task index, the journal, a production job on a
+   station — updates every one of them in the same change. A loop change documented in one
+   repository only is an unfinished change.
 
 ## Where things are
 
